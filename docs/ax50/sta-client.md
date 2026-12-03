@@ -1,5 +1,8 @@
 # AX50 WPA2/WPA3 station uplink validation
 
+Hardware NAT/flowtable follow-up and remaining limits:
+[GRX500 PAE validation](pae-offload.md).
+
 Scenario: one WPA2 or WPA3 Wi-Fi uplink, DHCP, routed/NAT Ethernet LAN.
 No credentials, network defaults or branding are added by this branch.
 
