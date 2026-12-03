@@ -32,6 +32,7 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/sysfs.h>
+#include <linux/hwmon.h>
 #include "wave600.h"
 #include "wave600_ipc.h"
 
@@ -1217,9 +1218,83 @@ static ssize_t cal_dump_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(cal_dump);
 
+/* Gen6 UMI_HDK_USER_DEMAND, vendor mhi_umi.h/core.c. Read only:
+ * calibrateMask remains zero; never run on an idle radio or during DFS CAC.
+ */
+static int wave600_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			     u32 attr, int channel, long *val)
+{
+	struct wave600_dev *wdev = dev_get_drvdata(dev);
+	struct wave600_radio *radio = &wdev->radios[channel / 3];
+	struct { __le32 temperature[3]; __le32 calibrate_mask; } __packed req = { 0 }, cfm;
+	s32 temperature;
+	int ret;
+
+	if (type != hwmon_temp || attr != hwmon_temp_input)
+		return -EOPNOTSUPP;
+	if (!radio->radio_enabled || !radio->ndev ||
+	    (!radio->ap_started && !netif_carrier_ok(radio->ndev)) ||
+	    radio->cac_in_progress)
+		return -ENODATA;
+	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx, 0x042c, 0x142c,
+				    &req, sizeof(req), &cfm, sizeof(cfm), 2000,
+				    radio->vap_id);
+	if (ret)
+		return ret;
+	temperature = (s32)le32_to_cpu(cfm.temperature[channel % 3]);
+	if (!cfm.temperature[0] && !cfm.temperature[1] && !cfm.temperature[2])
+		return -ENODATA;
+	if (temperature < -40 || temperature > 150)
+		return -ERANGE;
+	*val = temperature * 1000L;
+	return 0;
+}
+
+static int wave600_hwmon_label(struct device *dev, enum hwmon_sensor_types type,
+			      u32 attr, int channel, const char **str)
+{
+	static const char * const labels[] = {
+		"radio0_ant0", "radio0_ant1", "radio0_ant2",
+		"radio1_ant0", "radio1_ant1", "radio1_ant2"
+	};
+	*str = labels[channel];
+	return 0;
+}
+
+static umode_t wave600_hwmon_visible(const void *data, enum hwmon_sensor_types type,
+				     u32 attr, int channel)
+{
+	return 0444;
+}
+
+static const struct hwmon_ops wave600_hwmon_ops = {
+	.is_visible = wave600_hwmon_visible,
+	.read = wave600_hwmon_read,
+	.read_string = wave600_hwmon_label,
+};
+
+static const struct hwmon_channel_info * const wave600_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL,
+		HWMON_T_INPUT | HWMON_T_LABEL, HWMON_T_INPUT | HWMON_T_LABEL,
+		HWMON_T_INPUT | HWMON_T_LABEL, HWMON_T_INPUT | HWMON_T_LABEL,
+		HWMON_T_INPUT | HWMON_T_LABEL),
+	NULL
+};
+
+static const struct hwmon_chip_info wave600_hwmon_chip = {
+	.ops = &wave600_hwmon_ops,
+	.info = wave600_hwmon_info,
+};
+
 int wave600_stats_sysfs_create(struct wave600_dev *wdev)
 {
 	int ret;
+	struct device *hwmon;
+
+	hwmon = devm_hwmon_device_register_with_info(wdev->dev, "wave600", wdev,
+						  &wave600_hwmon_chip, NULL);
+	if (IS_ERR(hwmon))
+		return PTR_ERR(hwmon);
 
 	ret = device_create_file(wdev->dev, &dev_attr_fw_stats);
 	if (ret)
