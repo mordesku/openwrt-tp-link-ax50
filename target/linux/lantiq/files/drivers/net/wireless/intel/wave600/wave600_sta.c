@@ -415,6 +415,9 @@ int wave600_cfg80211_add_station(struct wiphy *wiphy,
 	sta->is_he = !!(req.flags_ext & W600_STA_FLAG_EXT_HE);
 	sta->is_vht = !!(req.flags & W600_STA_FLAG_VHT);
 	sta->is_ht = !!(req.flags & W600_STA_FLAG_HT);
+	sta->is_mfp = !!(req.flags & W600_STA_FLAG_MFP);
+	sta->is_wme = !!(req.flags & W600_STA_FLAG_WME);
+	sta->is_authorized = !radio->is_secure;
 	if (radio->sta_signal) {
 		sta->signal = radio->sta_signal;
 		sta->signal_avg = radio->sta_signal;
@@ -444,14 +447,15 @@ int wave600_cfg80211_change_station(struct wiphy *wiphy,
 	 * Open the 802.1X filter via UM_MAN_SET_802_1X_FILTER_REQ (0x0446).
 	 * Vendor core.c:9674-9690 _mtlk_send_filter_req.
 	 */
-	if (sid >= 0 && params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED)) && radio->is_secure) {
+	if (sid >= 0 && params &&
+	    (params->sta_flags_mask & BIT(NL80211_STA_FLAG_AUTHORIZED))) {
 		struct wave600_umi_802_1x_filter req;
 		struct wave600_umi_802_1x_filter cfm;
 		int ret;
 
 		memset(&req, 0, sizeof(req));
 		req.sid = cpu_to_le16((u16)sid);
-		req.is_filter_open = 1;
+		req.is_filter_open = !!(params->sta_flags_set & BIT(NL80211_STA_FLAG_AUTHORIZED));
 
 		ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
 					    WAVE600_UM_MAN_SET_802_1X_FILTER_REQ,
@@ -460,17 +464,10 @@ int wave600_cfg80211_change_station(struct wiphy *wiphy,
 					    &cfm, sizeof(cfm), 2000,
 					    radio->vap_id);
 		if (ret)
-			dev_warn(wdev->dev, "Radio %u SET_802_1X_FILTER IPC failed: %d\n",
-				 radio->radio_idx, ret);
-		else if (cfm.status)
-			dev_warn(wdev->dev, "Radio %u SET_802_1X_FILTER rejected by FW: status=%u\n",
-				 radio->radio_idx, le16_to_cpu(cfm.status));
-		else {
-			if (sta)
-				sta->is_authorized = true;
-			dev_dbg(wdev->dev, "Radio %u SET_802_1X_FILTER %pM (sid %u) OPENED\n",
-				radio->radio_idx, mac, sid);
-		}
+			return ret;
+		if (cfm.status)
+			return -EIO;
+		sta->is_authorized = req.is_filter_open;
 	}
 
 	return 0;
@@ -513,6 +510,7 @@ void wave600_sta_disconnect(struct wave600_radio *radio)
 	}
 	radio->auth_sid_valid = false;
 	radio->sta_bss_ready = false;
+	radio->sta_use_mfp = false;
 	netif_carrier_off(radio->ndev);
 }
 
@@ -573,6 +571,18 @@ int wave600_cfg80211_get_station(struct wiphy *wiphy,
 			 BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
 
 	sinfo->inactive_time = jiffies_to_msecs(jiffies - sta->last_rx);
+	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_STA_FLAGS);
+	sinfo->sta_flags.mask = BIT(NL80211_STA_FLAG_AUTHORIZED) |
+		BIT(NL80211_STA_FLAG_AUTHENTICATED) | BIT(NL80211_STA_FLAG_ASSOCIATED) |
+		BIT(NL80211_STA_FLAG_WME) | BIT(NL80211_STA_FLAG_MFP);
+	sinfo->sta_flags.set = BIT(NL80211_STA_FLAG_AUTHENTICATED) |
+		BIT(NL80211_STA_FLAG_ASSOCIATED);
+	if (sta->is_authorized)
+		sinfo->sta_flags.set |= BIT(NL80211_STA_FLAG_AUTHORIZED);
+	if (sta->is_wme)
+		sinfo->sta_flags.set |= BIT(NL80211_STA_FLAG_WME);
+	if (sta->is_mfp)
+		sinfo->sta_flags.set |= BIT(NL80211_STA_FLAG_MFP);
 	sinfo->connected_time = ktime_get_seconds() - sta->connect_time;
 	if (sta->signal < 0 && sta->signal >= -100) {
 		sinfo->signal = sta->signal;

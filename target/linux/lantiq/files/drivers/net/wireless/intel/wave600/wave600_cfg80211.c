@@ -1033,6 +1033,8 @@ static void wave600_mlme_rx_work(struct work_struct *work)
 							.aid = le16_to_cpu(mgmt->u.assoc_resp.aid) & 0x3fff,
 						};
 
+						if (radio->sta_use_mfp)
+							params.sta_flags_set |= BIT(NL80211_STA_FLAG_MFP);
 						ret = wave600_cfg80211_add_station(radio->wiphy,
 							radio->ndev, mgmt->bssid, &params);
 					}
@@ -1267,6 +1269,7 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 	ether_addr_copy(frame->sa, ndev->dev_addr);
 	ether_addr_copy(frame->bssid, req->bss->bssid);
 	radio->is_secure = req->crypto.n_ciphers_pairwise > 0;
+	radio->sta_use_mfp = req->use_mfp;
 	frame->u.assoc_req.capab_info = cpu_to_le16(WLAN_CAPABILITY_ESS |
 		WLAN_CAPABILITY_SHORT_SLOT_TIME |
 		(radio->is_secure ? WLAN_CAPABILITY_PRIVACY : 0));

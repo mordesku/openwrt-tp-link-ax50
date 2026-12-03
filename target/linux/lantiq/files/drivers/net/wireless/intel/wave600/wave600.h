@@ -42,6 +42,8 @@ struct wave600_station {
 	s8 signal;
 	s8 signal_avg;
 	bool is_authorized;
+	bool is_mfp;
+	bool is_wme;
 
 	/* Protocol and capability flags */
 	bool is_he;
@@ -186,6 +188,7 @@ struct wave600_radio {
 	bool auth_sid_valid;
 	bool sta_master_added;
 	bool sta_bss_ready;
+	bool sta_use_mfp;
 	u16 auth_sid;
 	u8 auth_sid_bssid[ETH_ALEN];
 	struct cfg80211_bss *assoc_bss;
