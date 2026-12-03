@@ -1,0 +1,53 @@
+#!/bin/sh
+# Read the vendor's persisted base MAC without modifying data_vol or bootenv.
+. /lib/functions.sh
+. /lib/functions/system.sh
+
+read_factory_mac() {
+	local mountpoint="/tmp/ax50-factory.$$" hex volume
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = tplink,archer-ax50-v1 ] || return 1
+	volume="$(grep -l '^data_vol$' /sys/class/ubi/ubi0_*/name 2>/dev/null)"
+	[ -n "$volume" ] || return 1
+	mkdir -m 700 "$mountpoint" || return 1
+	if ! mount -t ubifs -o ro ubi0:data_vol "$mountpoint"; then
+		rmdir "$mountpoint"
+		return 1
+	fi
+	if [ "$(wc -c < "$mountpoint/default-mac" 2>/dev/null)" = 6 ]; then
+		hex="$(hexdump -v -e '1/1 "%02x"' "$mountpoint/default-mac")"
+	fi
+	umount "$mountpoint" || return 1
+	rmdir "$mountpoint"
+	[ "${#hex}" = 12 ] || return 1
+	case "$hex" in *[!0-9a-f]*|000000000000|ffffffffffff) return 1 ;; esac
+	[ "$((0x${hex%??????????} & 1))" = 0 ] || return 1
+	printf '%s\n' "$hex" | sed 's/../&:/g;s/:$//'
+}
+
+fix_device() {
+	local section="$1" name current target
+	config_get name "$section" name
+	case "$name" in
+	br-lan|lan1|lan2|lan3|lan4) target="$factory_mac" ;;
+	wan) target="$(macaddr_add "$factory_mac" 1)" ;;
+	*) return 0 ;;
+	esac
+	config_get current "$section" macaddr
+	current="$(printf '%s' "$current" | tr A-F a-f)"
+	case "$current" in
+	''|00:e0:92:00:01:40|00:e0:92:00:01:41)
+		uci set "network.$section.macaddr=$target"
+		;;
+	esac
+}
+
+case "$1" in
+read|'') read_factory_mac ;;
+apply)
+	factory_mac="$(read_factory_mac)" || exit 1
+	config_load network
+	config_foreach fix_device device
+	uci commit network
+	;;
+*) echo 'Usage: ax50-factory-mac read|apply' >&2; exit 1 ;;
+esac
