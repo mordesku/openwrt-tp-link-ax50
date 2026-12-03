@@ -1,0 +1,27 @@
+#!/bin/sh
+# Blue: an IPv4 default-route uplink has carrier. Amber: no such uplink.
+# This follows wired WAN and Wi-Fi clients, including failover between them.
+amber=/sys/class/leds/amber:wan
+blue=/sys/class/leds/blue:wan
+[ -d "$amber" ] && [ -d "$blue" ] || exit 0
+
+uplink=
+for dev in $(ip -4 route show default | awk '{for (i=1;i<NF;i++) if ($i=="dev") print $(i+1)}'); do
+	[ "$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)" = 1 ] || continue
+	uplink="$dev"
+	break
+done
+
+echo none > "$amber/trigger"
+if [ -n "$uplink" ]; then
+	echo 0 > "$amber/brightness"
+	echo netdev > "$blue/trigger"
+	echo "$uplink" > "$blue/device_name"
+	echo 1 > "$blue/link"
+	echo 1 > "$blue/rx"
+	echo 1 > "$blue/tx"
+else
+	echo none > "$blue/trigger"
+	echo 0 > "$blue/brightness"
+	echo 1 > "$amber/brightness"
+fi
