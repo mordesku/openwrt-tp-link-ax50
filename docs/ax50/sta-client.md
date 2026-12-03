@@ -1,6 +1,6 @@
-# AX50 WPA2 station uplink validation
+# AX50 WPA2/WPA3 station uplink validation
 
-Scenario: one WPA2 Wi-Fi uplink, DHCP on that uplink, routed/NAT Ethernet LAN.
+Scenario: one WPA2 or WPA3 Wi-Fi uplink, DHCP, routed/NAT Ethernet LAN.
 No credentials, network defaults or branding are added by this branch.
 
 Hardware baseline: Archer AX50 v1 EU, Linux 6.12.112, combined test firmware
@@ -23,5 +23,40 @@ Factory PSDB, channel regulatory limits and calibration are retained. The
 
 Suggested review/retest: WPA2 on each band, down/up, remote deauth and failed
 authentication, loss/return of the AP, reload while traffic flows, and baseline
-AP operation. WPA3/PMF, multiple VAPs, IPv6 uplink, MCS/NSS reporting, throughput,
+AP operation. Multiple VAPs, IPv6 uplink, MCS/NSS reporting, throughput,
 firmware recovery and multi-day stability are not established by these tests.
+
+## Factory addressing, WPA3 and recovery follow-up
+
+Factory CIS Card ID supplies the base Wi-Fi MAC; the second radio uses base+1.
+Both netdev and wiphy permanent addresses are initialized. Invalid factory data
+uses a per-device random fallback instead of a shared fixed placeholder. No
+calibration data is written.
+
+The STA_ADD MFP flag follows negotiated PMF. Station authorization updates
+honor the nl80211 change mask, support revocation and propagate firmware errors.
+Authenticated, associated, authorized, WME and MFP state is reported to userspace.
+
+The AX50-only procd service checks the local STA gateway every ten seconds.
+It accepts a REACHABLE neighbor when the gateway does not answer ICMP, retries
+reassociation after repeated gateway failures, and bounds DHCP/radio retries
+with a cooldown. Normal scanning/authentication is left to wpa_supplicant.
+It does not probe an Internet service or reboot/flash the router.
+
+Hardware follow-up on the combined Linux 6.12.112 build from source
+969844e5d5425629b23f807d98978855f503c100: SAE/H2E with required PMF,
+DHCP and HTTPS 200 from Ethernet passed on both 2.4 GHz/channel 6 and
+5 GHz/channel 100. Returning to 5 GHz passed again. Factory MACs and station
+flags were verified after the real bank-A update. Split PR branches have
+not independently been flashed.
+
+An earlier controlled wrong gateway-neighbor injection triggered reassociation
+and recovered HTTPS after clearing the fault. This was not a physical AP
+outage test. On the new image the service was enabled and healthy; the fault
+injection was not repeated.
+
+Known limitations: client data still uses/reports legacy rates, so HT/VHT/HE
+performance is unfinished. A separate AP5GHz/VAP cleanup experiment lost
+management access and required a physical restart; that experiment and the
+failed HT changes are excluded. AP2.4 WPA3 data was checked on the earlier
+combined kernel, not on this exact release. No multi-day stability claim.
