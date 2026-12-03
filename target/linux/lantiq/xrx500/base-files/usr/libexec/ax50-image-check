@@ -1,0 +1,57 @@
+#!/bin/sh
+AX50_PREFIX=sysupgrade-tplink_archer-ax50-v1
+AX50_LEB=126976
+
+ax50_check_image() {
+	local image="$1" manifest member list actual value
+	[ -f "$image" ] || return 1
+	list="$(tar -tf "$image" 2>/dev/null)" || return 1
+	[ "$(printf '%s\n' "$list" | wc -l)" = 5 ] || return 1
+	for member in "$AX50_PREFIX/" "$AX50_PREFIX/CONTROL" "$AX50_PREFIX/manifest.json" "$AX50_PREFIX/kernel" "$AX50_PREFIX/root"; do
+		[ "$(printf '%s\n' "$list" | grep -Fxc "$member")" = 1 ] || return 1
+	done
+	manifest="$(tar -xOf "$image" "$AX50_PREFIX/manifest.json" 2>/dev/null)" || return 1
+	[ "$(jsonfilter -s "$manifest" -e '@.format')" = ax50-a-v1 ] &&
+	[ "$(jsonfilter -s "$manifest" -e '@.board')" = tplink,archer-ax50-v1 ] || return 1
+	AX50_KERNEL_SIZE="$(jsonfilter -s "$manifest" -e '@.kernel.size')"
+	AX50_ROOT_SIZE="$(jsonfilter -s "$manifest" -e '@.root.size')"
+	AX50_KERNEL_SHA="$(jsonfilter -s "$manifest" -e '@.kernel.sha256')"
+	AX50_ROOT_SHA="$(jsonfilter -s "$manifest" -e '@.root.sha256')"
+	for value in "$AX50_KERNEL_SIZE" "$AX50_ROOT_SIZE"; do
+		case "$value" in ''|*[!0-9]*) return 1 ;; esac
+	done
+	[ "$AX50_KERNEL_SIZE" -gt 64 ] && [ "$AX50_KERNEL_SIZE" -le 8388608 ] &&
+	[ "$AX50_ROOT_SIZE" -gt 4096 ] && [ "$AX50_ROOT_SIZE" -le 67108864 ] || return 1
+	for value in "$AX50_KERNEL_SHA" "$AX50_ROOT_SHA"; do
+		printf '%s\n' "$value" | grep -Eq '^[0-9a-f]{64}$' || return 1
+	done
+	for member in kernel root; do
+		case "$member" in kernel) value="$AX50_KERNEL_SHA"; actual="$AX50_KERNEL_SIZE" ;; root) value="$AX50_ROOT_SHA"; actual="$AX50_ROOT_SIZE" ;; esac
+		[ "$(tar -xOf "$image" "$AX50_PREFIX/$member" 2>/dev/null | wc -c)" = "$actual" ] &&
+		[ "$(tar -xOf "$image" "$AX50_PREFIX/$member" 2>/dev/null | sha256sum | cut -d' ' -f1)" = "$value" ] || return 1
+	done
+	[ "$(tar -xOf "$image" "$AX50_PREFIX/kernel" 2>/dev/null | head -c 4 | hexdump -v -e '1/1 "%02x"')" = 27051956 ] &&
+	[ "$(tar -xOf "$image" "$AX50_PREFIX/root" 2>/dev/null | head -c 4 | hexdump -v -e '1/1 "%02x"')" = 68737173 ] || return 1
+	AX50_KERNEL_PEBS=$(((AX50_KERNEL_SIZE + AX50_LEB - 1) / AX50_LEB))
+	AX50_ROOT_PEBS=$(((AX50_ROOT_SIZE + AX50_LEB - 1) / AX50_LEB))
+}
+
+ax50_check_layout() {
+	local root="${AX50_UBI_SYSFS:-/sys/class/ubi}" free current0 current1 extra
+	[ "$(cat /tmp/sysinfo/board_name)" = tplink,archer-ax50-v1 ] || return 1
+	grep -Eq 'root=/dev/ubiblock0_1( |$)' /proc/cmdline || return 1
+	[ "$(cat "$root/ubi0_0/name")" = kernelA ] &&
+	[ "$(cat "$root/ubi0_1/name")" = rootfsA ] &&
+	[ "$(cat "$root/ubi0_2/name")" = kernelB ] &&
+	[ "$(cat "$root/ubi0_3/name")" = rootfsB ] &&
+	[ "$(cat "$root/ubi0_5/name")" = rootfs_data ] || return 1
+	[ "$(cat "$root/ubi0_0/usable_eb_size")" = "$AX50_LEB" ] &&
+	[ "$(cat "$root/ubi0_1/usable_eb_size")" = "$AX50_LEB" ] || return 1
+	free="$(cat "$root/ubi0/avail_eraseblocks")"
+	current0="$(cat "$root/ubi0_0/reserved_ebs")"
+	current1="$(cat "$root/ubi0_1/reserved_ebs")"
+	extra=0
+	[ "$current0" -ge "$AX50_KERNEL_PEBS" ] || extra=$((extra + AX50_KERNEL_PEBS - current0))
+	[ "$current1" -ge "$AX50_ROOT_PEBS" ] || extra=$((extra + AX50_ROOT_PEBS - current1))
+	[ "$free" -ge "$extra" ]
+}
