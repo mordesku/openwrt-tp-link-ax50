@@ -3,8 +3,8 @@
  * Intel / MaxLinear Wave600 (WAV654) cfg80211 interface
  *
  * Dual-Band Concurrent (DBDC) AP implementation (Variant B):
- *  - Radio 0: 2.4 GHz band (b/g/n HT20), phy0, wlan0 (MAC 02:50:43:00:00:01), ep=1, vap_id=0
- *  - Radio 1: 5 GHz band (a/n/ac HT20/40/80/160), phy1, wlan1 (MAC 02:50:43:00:00:02), ep=0, vap_id=0
+ *  - Radio 0: 2.4 GHz band (b/g/n HT20), phy0, wlan0, ep=1, vap_id=0
+ *  - Radio 1: 5 GHz band (a/n/ac HT20/40/80/160), phy1, wlan1, ep=0, vap_id=0
  *  - start_ap implementing the vendor sequence (core.c/beacon_manager.c):
  *      VAP_DB ADD (0x041E) -> MIB_IEEE_ADDRESS (0x0040) ->
  *      MIB_PRE_ACTIVATE (0x0109) -> MIB_SPECTRUM_MODE (0x1202) ->
@@ -1947,11 +1947,6 @@ void wave600_diag_handlers_probe(struct wave600_dev *wdev)
 /* DBDC Radio Registration                                            */
 /* ------------------------------------------------------------------ */
 
-static const u8 wlan_macs[2][ETH_ALEN] = {
-	{ 0x02, 0x50, 0x43, 0x00, 0x00, 0x01 }, /* wlan0: 2.4 GHz */
-	{ 0x02, 0x50, 0x43, 0x00, 0x00, 0x02 }, /* wlan1: 5 GHz */
-};
-
 static const u32 wave600_cipher_suites[] = {
 	WLAN_CIPHER_SUITE_CCMP,
 	WLAN_CIPHER_SUITE_TKIP,
@@ -2173,7 +2168,17 @@ static int wave600_radio_init(struct wave600_dev *wdev, u8 radio_idx)
 	wdev_net->wiphy = wiphy;
 	wdev_net->netdev = radio->ndev;
 	radio->ndev->ieee80211_ptr = wdev_net;
-	eth_hw_addr_set(radio->ndev, wlan_macs[radio_idx]);
+	if (is_valid_ether_addr(wdev->cal.mac_address)) {
+		u8 mac[ETH_ALEN];
+
+		u64_to_ether_addr(ether_addr_to_u64(wdev->cal.mac_address) + radio_idx, mac);
+		eth_hw_addr_set(radio->ndev, mac);
+	} else {
+		eth_hw_addr_random(radio->ndev);
+		dev_warn(wdev->dev, "Radio %u: invalid factory MAC, using random address\n",
+			 radio_idx);
+	}
+	ether_addr_copy(wiphy->perm_addr, radio->ndev->dev_addr);
 	radio->ndev->netdev_ops = &wave600_netdev_ops;
 
 	ret = wiphy_register(wiphy);
