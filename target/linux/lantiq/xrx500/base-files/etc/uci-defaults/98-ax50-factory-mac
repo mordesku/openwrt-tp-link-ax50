@@ -1,0 +1,3 @@
+#!/bin/sh
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = tplink,archer-ax50-v1 ] || exit 0
+/usr/libexec/ax50-factory-mac apply
