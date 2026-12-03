@@ -39,6 +39,7 @@
 #include <linux/udp.h>
 #include <linux/vmalloc.h>
 #include <net/dsa.h>
+#include <net/cfg80211.h>
 #include <net/flow_offload.h>
 #include <net/pkt_cls.h>
 #include <lantiq_dmax.h>
@@ -1473,6 +1474,42 @@ static int grx500_poll(struct napi_struct *napi, int budget)
 							break;
 						}
 					}
+				}
+				/* In STA mode the Ethernet source can be any host behind
+				 * the AP, so the AP peer table cannot identify that RX
+				 * interface. The shared DC ring's sppid is not a reliable
+				 * radio discriminator either. Match local unicast first;
+				 * multicast may use a single connected STA. With multiple
+				 * connected uplinks, retain the port-based fallback.
+				 */
+				if (!wlan_ndev) {
+					struct net_device *sta_ndev = NULL;
+					bool ambiguous = false;
+
+					for (i = 0; i < GRX500_DCDP_MAX_RADIOS && !wlan_ndev; i++) {
+						struct grx500_dcdp_port *p = &dp->dcdp_ports[i];
+
+						if (!p->active)
+							continue;
+						for (j = 0; j < GRX500_DCDP_MAX_NETDEVS; j++) {
+							struct net_device *nd = p->netdevs[j].ndev;
+
+							if (!nd || !netif_running(nd) || !netif_carrier_ok(nd))
+								continue;
+							if (ether_addr_equal(eh->h_dest, nd->dev_addr)) {
+								wlan_ndev = nd;
+								break;
+							}
+							if (nd->ieee80211_ptr &&
+							    nd->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION) {
+								if (sta_ndev && sta_ndev != nd)
+									ambiguous = true;
+								sta_ndev = nd;
+							}
+						}
+					}
+					if (!wlan_ndev && !ambiguous && is_multicast_ether_addr(eh->h_dest))
+						wlan_ndev = sta_ndev;
 				}
 				if (!wlan_ndev) {
 					u32 slot = sppid & 1;

@@ -23,6 +23,27 @@ int wave600_radio_find_sid(struct wave600_radio *radio, const u8 *mac)
 	return -ENOENT;
 }
 
+int wave600_radio_find_tx_sid(struct wave600_radio *radio, const u8 *dest)
+{
+	int i, sid = -ENOENT;
+
+	if (!radio->wdev_net || radio->wdev_net->iftype != NL80211_IFTYPE_STATION)
+		return wave600_radio_find_sid(radio, dest);
+
+	/* A station sends every unicast frame through its associated AP, even
+	 * when the Ethernet destination is a host behind that AP. Do not guess
+	 * a peer if firmware has more than one station entry.
+	 */
+	for (i = 0; i < WAVE600_MAX_STATIONS; i++) {
+		if (!radio->stations[i].valid)
+			continue;
+		if (sid >= 0)
+			return -ENOTUNIQ;
+		sid = radio->stations[i].sid;
+	}
+	return sid;
+}
+
 struct wave600_station *wave600_find_sta(struct wave600_radio *radio, const u8 *mac)
 {
 	int i;
@@ -46,6 +67,7 @@ static struct wave600_station *wave600_add_sta_entry(struct wave600_radio *radio
 		sta->last_rx = jiffies;
 		sta->last_fw_tsf = 0;
 		sta->last_fw_rx_time = 0;
+		dev_get_stats(radio->ndev, &sta->netdev_stats_base);
 		return sta;
 	}
 
@@ -63,6 +85,7 @@ static struct wave600_station *wave600_add_sta_entry(struct wave600_radio *radio
 				sta->signal_avg = radio->sta_signal;
 			}
 			sta->is_authorized = false;
+			dev_get_stats(radio->ndev, &sta->netdev_stats_base);
 			radio->num_stations++;
 			return sta;
 		}
@@ -152,6 +175,8 @@ static void wave600_teardown_station(struct wave600_radio *radio, struct wave600
 	else if (rcfm.status)
 		dev_warn(wdev->dev, "Radio %u REMOVE_SID rejected by FW: status=%u\n",
 			 radio->radio_idx, rcfm.status);
+	if (radio->auth_sid_valid && radio->auth_sid == sid)
+		radio->auth_sid_valid = false;
 }
 
 int wave600_cfg80211_add_station(struct wiphy *wiphy,
@@ -176,7 +201,9 @@ int wave600_cfg80211_add_station(struct wiphy *wiphy,
 		rates_len = min_t(u8, params->link_sta_params.supported_rates_len, (u8)sizeof(req.rates));
 	}
 
-	if (!radio->ap_started)
+	if (!radio->ap_started &&
+	    !(ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION &&
+	      radio->vap_added && radio->radio_enabled))
 		return -ENETDOWN;
 
 	dev_dbg(wdev->dev, "Radio %u cfg80211: add station %pM (aid %u)\n",
@@ -203,12 +230,19 @@ int wave600_cfg80211_add_station(struct wiphy *wiphy,
 	 */
 	memset(&sid_req, 0, sizeof(sid_req));
 	ether_addr_copy(sid_req.addr, mac);
-	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
+	if (ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION &&
+	    radio->auth_sid_valid && ether_addr_equal(mac, radio->auth_sid_bssid)) {
+		memset(&sid_cfm, 0, sizeof(sid_cfm));
+		sid_cfm.sid = cpu_to_le16(radio->auth_sid);
+		ret = 0;
+	} else {
+		ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
 				    WAVE600_UM_MAN_REQUEST_SID_REQ,
 				    WAVE600_MC_MAN_REQUEST_SID_CFM,
 				    &sid_req, sizeof(sid_req),
 				    &sid_cfm, sizeof(sid_cfm), 2000,
 				    radio->vap_id);
+	}
 	if (ret) {
 		dev_warn(wdev->dev, "Radio %u REQUEST_SID IPC failed: %d\n", radio->radio_idx, ret);
 		return ret;
@@ -339,11 +373,12 @@ int wave600_cfg80211_add_station(struct wiphy *wiphy,
 				    WAVE600_MC_MAN_STA_ADD_CFM,
 				    &req, sizeof(req), &cfm, sizeof(cfm), 2000,
 				    radio->vap_id);
-	if (ret) {
+	if (ret || cfm.status) {
 		struct wave600_umi_remove_sid rem_req;
 		struct wave600_umi_remove_sid rem_cfm;
 
-		dev_warn(wdev->dev, "Radio %u STA_ADD IPC failed: %d\n", radio->radio_idx, ret);
+		dev_warn(wdev->dev, "Radio %u STA_ADD failed: IPC=%d FW status=%u\n",
+			 radio->radio_idx, ret, ret ? 0 : cfm.status);
 		/* Cleanup allocated SID on error */
 		memset(&rem_req, 0, sizeof(rem_req));
 		rem_req.sid = sid_cfm.sid;
@@ -353,18 +388,36 @@ int wave600_cfg80211_add_station(struct wiphy *wiphy,
 				      &rem_req, sizeof(rem_req),
 				      &rem_cfm, sizeof(rem_cfm), 2000,
 				      radio->vap_id);
-		return ret;
+		return ret ? ret : -EIO;
 	}
 
 	sta = wave600_add_sta_entry(radio, mac, sid);
-	if (sta) {
-		sta->is_he = !!(req.flags_ext & W600_STA_FLAG_EXT_HE);
-		sta->is_vht = !!(req.flags & W600_STA_FLAG_VHT);
-		sta->is_ht = !!(req.flags & W600_STA_FLAG_HT);
-		if (radio->sta_signal) {
-			sta->signal = radio->sta_signal;
-			sta->signal_avg = radio->sta_signal;
-		}
+	if (!sta) {
+		struct wave600_umi_sta_remove remove_req = { .sid = sid_cfm.sid };
+		struct wave600_umi_sta_remove remove_cfm;
+		struct wave600_umi_remove_sid rem_req = { .sid = sid_cfm.sid };
+		struct wave600_umi_remove_sid rem_cfm;
+
+		wave600_ipc_cmd_radio(wdev, radio->radio_idx,
+				      WAVE600_UM_MAN_STA_REMOVE_REQ,
+				      WAVE600_MC_MAN_STA_REMOVE_CFM,
+				      &remove_req, sizeof(remove_req),
+				      &remove_cfm, sizeof(remove_cfm), 2000,
+				      radio->vap_id);
+		wave600_ipc_cmd_radio(wdev, radio->radio_idx,
+				      WAVE600_UM_MAN_REMOVE_SID_REQ,
+				      WAVE600_MC_MAN_REMOVE_SID_CFM,
+				      &rem_req, sizeof(rem_req),
+				      &rem_cfm, sizeof(rem_cfm), 2000,
+				      radio->vap_id);
+		return -ENOSPC;
+	}
+	sta->is_he = !!(req.flags_ext & W600_STA_FLAG_EXT_HE);
+	sta->is_vht = !!(req.flags & W600_STA_FLAG_VHT);
+	sta->is_ht = !!(req.flags & W600_STA_FLAG_HT);
+	if (radio->sta_signal) {
+		sta->signal = radio->sta_signal;
+		sta->signal_avg = radio->sta_signal;
 	}
 	dev_dbg(wdev->dev, "Radio %u STA_ADD %pM confirmed: status=%u sid=%u (flags=0x%02x flags_ext=0x%02x HE=%d VHT=%d HT=%d)\n",
 		radio->radio_idx, mac, cfm.status, sid, req.flags, req.flags_ext,
@@ -437,6 +490,32 @@ void wave600_radio_flush_stations(struct wave600_radio *radio)
 	}
 }
 
+void wave600_sta_disconnect(struct wave600_radio *radio)
+{
+	struct wave600_dev *wdev = radio->wdev;
+	bool reserved_only = radio->auth_sid_valid &&
+		!wave600_find_sta(radio, radio->auth_sid_bssid);
+
+	if (wdev->state == W600_STATE_RUNNING && !atomic_read(&wdev->in_recovery)) {
+		wave600_radio_flush_stations(radio);
+		if (reserved_only) {
+			struct wave600_umi_remove_sid req = {
+				.sid = cpu_to_le16(radio->auth_sid),
+			}, cfm;
+
+			wave600_ipc_cmd_radio(wdev, radio->radio_idx,
+				WAVE600_UM_MAN_REMOVE_SID_REQ, WAVE600_MC_MAN_REMOVE_SID_CFM,
+				&req, sizeof(req), &cfm, sizeof(cfm), 2000, radio->vap_id);
+		}
+	} else {
+		memset(radio->stations, 0, sizeof(radio->stations));
+		radio->num_stations = 0;
+	}
+	radio->auth_sid_valid = false;
+	radio->sta_bss_ready = false;
+	netif_carrier_off(radio->ndev);
+}
+
 int wave600_cfg80211_del_station(struct wiphy *wiphy,
 				 struct net_device *ndev,
 				 struct station_del_parameters *params)
@@ -445,7 +524,9 @@ int wave600_cfg80211_del_station(struct wiphy *wiphy,
 	struct wave600_dev *wdev = radio->wdev;
 	struct wave600_station *sta = NULL;
 
-	if (!radio->ap_started || atomic_read(&wdev->in_recovery) ||
+	if ((!radio->ap_started && !(radio->wdev_net &&
+	     radio->wdev_net->iftype == NL80211_IFTYPE_STATION && radio->vap_added)) ||
+	    atomic_read(&wdev->in_recovery) ||
 	    wdev->state != W600_STATE_RUNNING) {
 		if (params && params->mac)
 			wave600_del_sta_entry(radio, params->mac);
@@ -486,6 +567,8 @@ int wave600_cfg80211_get_station(struct wiphy *wiphy,
 			 BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
 			 BIT_ULL(NL80211_STA_INFO_RX_BYTES) |
 			 BIT_ULL(NL80211_STA_INFO_TX_BYTES) |
+		BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
+		BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
 			 BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
 			 BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
 
@@ -503,6 +586,23 @@ int wave600_cfg80211_get_station(struct wiphy *wiphy,
 	sinfo->tx_bytes = sta->tx_bytes;
 	sinfo->rx_packets = sta->rx_packets;
 	sinfo->tx_packets = sta->tx_packets;
+	if (ndev->ieee80211_ptr &&
+	    ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION &&
+	    radio->num_stations == 1) {
+		struct rtnl_link_stats64 storage;
+		const struct rtnl_link_stats64 *cur = dev_get_stats(ndev, &storage);
+		const struct rtnl_link_stats64 *base = &sta->netdev_stats_base;
+
+		/* Data RX goes straight from DirectConnect to the network stack;
+		 * Ethernet source/destination need not equal the AP's BSSID.
+		 * Use this STA netdev's complete counters instead of EAPOL-only
+		 * peer lookups. Keep per-peer accounting unchanged for AP mode.
+		 */
+		sinfo->rx_bytes = cur->rx_bytes >= base->rx_bytes ? cur->rx_bytes - base->rx_bytes : 0;
+		sinfo->tx_bytes = cur->tx_bytes >= base->tx_bytes ? cur->tx_bytes - base->tx_bytes : 0;
+		sinfo->rx_packets = cur->rx_packets >= base->rx_packets ? cur->rx_packets - base->rx_packets : 0;
+		sinfo->tx_packets = cur->tx_packets >= base->tx_packets ? cur->tx_packets - base->tx_packets : 0;
+	}
 
 	/* Live TX Rate from firmware telemetry */
 	if (sta->tx_bitrate > 0) {

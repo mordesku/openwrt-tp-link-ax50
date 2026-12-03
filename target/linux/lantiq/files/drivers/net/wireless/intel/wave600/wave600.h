@@ -13,6 +13,7 @@
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <linux/netdevice.h>
+#include <linux/skbuff.h>
 #include <net/cfg80211.h>
 #include "wave600_ipc.h"
 #include "wave600_dma.h"
@@ -54,6 +55,9 @@ struct wave600_station {
 	u64 tx_bytes;
 	u32 rx_packets;
 	u32 tx_packets;
+	/* STA has one AP peer: DirectConnect counters belong to that peer.
+	 * Snapshot the netdev at association, so reconnects start from zero. */
+	struct rtnl_link_stats64 netdev_stats_base;
 
 	/* Dynamic rate tracking */
 	u32 tx_bitrate;		/* in 100 kbps units (e.g. 12010 = 1201.0 Mbps) */
@@ -137,6 +141,7 @@ struct wave600_radio {
 	u8 ap_width;
 	u32 ap_freq;
 	int tx_power_dbm;
+	u16 tx_power_channel; /* channel of the last successful factory TPC load */
 	u64 mgmt_tx_cookie;
 
 	/* Station tracking */
@@ -171,6 +176,20 @@ struct wave600_radio {
 	bool scan_in_progress;
 	bool scan_aborted;
 	u32 scan_freq;
+
+	/* cfg80211 MLME callbacks may sleep; management RX arrives in NAPI. */
+	struct sk_buff_head mlme_rx_queue;
+	struct work_struct mlme_rx_work;
+	struct delayed_work auth_timeout_work;
+	u8 auth_bssid[ETH_ALEN];
+	bool auth_pending;
+	bool auth_sid_valid;
+	bool sta_master_added;
+	bool sta_bss_ready;
+	u16 auth_sid;
+	u8 auth_sid_bssid[ETH_ALEN];
+	struct cfg80211_bss *assoc_bss;
+	struct delayed_work assoc_timeout_work;
 };
 
 struct grx500_dcdp_port;
@@ -249,12 +268,15 @@ static inline struct wave600_radio *wave600_ndev_to_radio(struct net_device *nde
 }
 
 int wave600_radio_find_sid(struct wave600_radio *radio, const u8 *mac);
+int wave600_radio_find_tx_sid(struct wave600_radio *radio, const u8 *dest);
 int wave600_cal_init(struct wave600_dev *wdev);
 void wave600_cal_cleanup(struct wave600_dev *wdev);
 int wave600_cfg80211_init(struct wave600_dev *wdev);
 void wave600_cfg80211_cleanup(struct wave600_dev *wdev);
 int wave600_cfg80211_restore_ap(struct wave600_radio *radio);
 void wave600_cfg80211_abort_scan(struct wave600_radio *radio);
+void wave600_cfg80211_queue_mlme(struct wave600_radio *radio, const u8 *frame,
+				 size_t len);
 void wave600_diag_handlers_probe(struct wave600_dev *wdev);
 int wave600_stats_init(struct wave600_dev *wdev);
 void wave600_stats_cleanup(struct wave600_dev *wdev);

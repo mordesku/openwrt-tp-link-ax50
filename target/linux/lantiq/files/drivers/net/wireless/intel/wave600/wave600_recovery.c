@@ -161,6 +161,9 @@ static void wave600_recovery_work_fn(struct work_struct *work)
 		wave600_cfg80211_abort_scan(r);
 		r->radio_enabled = false;
 		r->vap_added = false;
+		r->sta_master_added = false;
+		r->auth_sid_valid = false;
+		r->sta_bss_ready = false;
 		for (s = 0; s < WAVE600_MAX_STATIONS; s++) {
 			if (r->stations[s].valid) {
 				memcpy(prev_sta_macs[i][prev_sta_cnt[i]],

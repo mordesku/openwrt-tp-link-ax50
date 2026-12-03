@@ -238,7 +238,8 @@ struct wave600_umi_set_wmm_params {
 struct wave600_umi_tx_power_limit {
 	u8 get_set_operation;	/* API_GET_OPERATION=1 / API_SET_OPERATION=0 */
 	u8 power_limit_offset;
-	u8 reserved[2];
+	u8 status;
+	u8 reserved;
 } __packed;
 
 /* UMI_CCA_TH_t (vendor mhi_umi.h:3219, message 0x0468) */

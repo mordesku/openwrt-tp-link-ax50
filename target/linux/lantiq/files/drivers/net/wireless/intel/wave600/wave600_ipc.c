@@ -354,7 +354,9 @@ static int wave600_ipc_process_fifo_ind(struct wave600_dev *wdev)
 							"Class 3 Error: vap=%u addr=%pM\n",
 							err->entries[i].vap_id,
 							err->entries[i].addr);
-						if (ndev)
+						if (ndev && ndev->ieee80211_ptr &&
+						    (ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_AP ||
+						     ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_P2P_GO))
 							cfg80211_rx_spurious_frame(ndev,
 										   err->entries[i].addr,
 										   GFP_ATOMIC);
