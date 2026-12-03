@@ -1,0 +1,6 @@
+{
+  "luci-ax50-hwmon": {
+    "description": "Read AX50 hardware temperatures",
+    "read": { "ubus": { "ax50.hwmon": [ "getTemperatures" ] } }
+  }
+}
