@@ -3151,21 +3151,15 @@ EXPORT_SYMBOL_GPL(grx500_dcdp_unbind_netdev);
 int grx500_dcdp_setup_tc(enum tc_setup_type type, void *type_data)
 {
 	struct grx500_datapath *dp = READ_ONCE(g_grx500_dp);
-	struct flow_cls_offload *f = type_data;
 
-	if (!dp || type != TC_SETUP_FT || !f)
+	if (!dp || !dp->ndev || type != TC_SETUP_FT || !type_data)
 		return -EOPNOTSUPP;
 
-	switch (f->command) {
-	case FLOW_CLS_REPLACE:
-		return grx500_pae_cls_replace(dp, f);
-	case FLOW_CLS_DESTROY:
-		return grx500_pae_cls_destroy(dp, f);
-	case FLOW_CLS_STATS:
-		return 0;
-	default:
-		return -EOPNOTSUPP;
-	}
+	/* TC_SETUP_FT supplies flow_block_offload, not flow_cls_offload.
+	 * Share the conduit binding/refcount path; individual rules and stats
+	 * arrive later as TC_SETUP_CLSFLOWER through grx500_ft_block_cb().
+	 */
+	return grx500_setup_tc(dp->ndev, type, type_data);
 }
 EXPORT_SYMBOL_GPL(grx500_dcdp_setup_tc);
 
