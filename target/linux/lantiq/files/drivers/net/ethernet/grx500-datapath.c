@@ -2178,8 +2178,12 @@ static int grx500_pae_cls_replace(struct grx500_datapath *dp,
 				return -EOPNOTSUPP;
 			ret = get_subif(out_dev, flow.dst_mac,
 					&flow.dst_subif_id);
-			if (ret)
+			if (ret) {
+				dp->pae_last_stage = 10;
+				dp->pae_last_err = ret;
+				dp->pae_replace_err++;
 				return ret;
+			}
 		}
 	}
 
@@ -2675,6 +2679,37 @@ static ssize_t status_show(struct device *dev,
 		len += sysfs_emit_at(buf, len,
 			"pae_regs gctrl0=%04x gctrl1=%04x tfcr_num=%04x tfcr0_k12=%04x tfcr0_v9=%04x tfcr0_vld=%u\n",
 			gctrl0, gctrl1, tfcr_num, k12, v9, vld);
+		/* Read a bounded sample without clearing hardware hit/counter state.
+		 * Accepted rules alone do not prove that packets matched in PAE.
+		 */
+		{
+			struct grx500_pae_flow_entry *entry;
+			u32 tracked = 0, sampled = 0, hits = 0, errors = 0;
+			u64 packets = 0;
+			int bucket;
+
+			mutex_lock(&dp->pae_lock);
+			hash_for_each(dp->pae_flows, bucket, entry, hnode) {
+				bool hit = false;
+				u32 count = 0;
+
+				tracked++;
+				if (sampled >= 32)
+					continue;
+				sampled++;
+				if (grx500_pae_session_hit_stats(dp->pae,
+						entry->session_idx, false, &hit, &count)) {
+					errors++;
+					continue;
+				}
+				hits += hit;
+				packets += count;
+			}
+			mutex_unlock(&dp->pae_lock);
+			len += sysfs_emit_at(buf, len,
+				"pae_live tracked=%u sampled=%u hit_entries=%u packets=%llu read_errors=%u\n",
+				tracked, sampled, hits, (unsigned long long)packets, errors);
+		}
 	}
 	if (dp->dcdp_ports[0].active) {
 		u32 cctrl = 0, cdba = 0, cdptnrd = 0, cis = 0, cie = 0;

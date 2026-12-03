@@ -1802,7 +1802,10 @@ static int wave600_dcdp_get_subif(struct net_device *ndev, const u8 *mac,
 	if (!radio || !mac || !subif_id)
 		return -EINVAL;
 
-	sid = wave600_radio_find_sid(radio, mac);
+	/* Routed STA traffic may target a gateway behind the associated AP.
+	 * Use the same peer selection as the ordinary transmit path.
+	 */
+	sid = wave600_radio_find_tx_sid(radio, mac);
 	if (sid < 0)
 		return -ENOENT;
 
