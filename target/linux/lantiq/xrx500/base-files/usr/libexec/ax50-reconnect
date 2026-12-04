@@ -1,0 +1,89 @@
+#!/bin/sh
+# Recover a wedged STA link without rebooting the router or probing the Internet.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = tplink,archer-ax50-v1 ] || exit 0
+. /lib/functions.sh
+. /lib/functions/network.sh
+
+check_station() {
+	local section="$1" mode disabled radio ifname networks network gateway dev
+	local status state now fails=0 last=0 previous=unknown reason= result
+	config_get mode "$section" mode
+	[ "$mode" = sta ] || return 0
+	config_get_bool disabled "$section" disabled 0
+	[ "$disabled" = 0 ] || return 0
+	config_get radio "$section" device
+	config_get_bool disabled "$radio" disabled 0
+	[ "$disabled" = 0 ] || return 0
+	config_get ifname "$section" ifname
+	config_get networks "$section" network
+	network="${networks%% *}"
+	[ -n "$radio" ] && [ -n "$ifname" ] && [ -n "$network" ] || return 0
+	case "$radio:$ifname:$network" in *[!A-Za-z0-9_.:@-]*) return 0 ;; esac
+	[ -d "/sys/class/net/$ifname" ] || return 0
+	case "$(readlink "/sys/class/net/$ifname/device/driver")" in *wave600*) ;; *) return 0 ;; esac
+	now="$(cut -d. -f1 /proc/uptime)"
+	[ "$now" -ge 60 ] || return 0
+	state="/var/run/ax50-reconnect.$ifname"
+	[ ! -r "$state" ] || read -r fails last previous < "$state"
+	case "$fails:$last" in *[!0-9:]*|:*) fails=0; last=0 ;; esac
+	status="$(ubus -t 3 call "wpa_supplicant.$ifname" control '{"command":"STATUS"}' 2>/dev/null | jsonfilter -e '@.result')"
+	if printf '%s\n' "$status" | grep -q '^wpa_state=COMPLETED$'; then
+		if network_get_device dev "$network" && network_get_gateway gateway "$network"; then
+			if ping -q -c 1 -W 2 -I "$dev" "$gateway" >/dev/null 2>&1 ||
+			   ip neigh show dev "$dev" | grep -F "$gateway " | grep -q 'REACHABLE'; then
+				[ "$previous" != failed ] || logger -t ax50-reconnect "$ifname: gateway reachable again"
+				printf '0 %s healthy\n' "$last" > "$state"
+				return 0
+			fi
+			reason=gateway-unreachable
+		else
+			# Association completed but DHCP may still be negotiating.
+			reason=dhcp-pending
+		fi
+	elif [ -n "$status" ]; then
+		# Let the supplicant do its normal scan/auth/retry cycle; do not
+		# continuously restart radios while the AP is absent.
+		printf '0 %s scanning\n' "$last" > "$state"
+		return 0
+	else
+		reason=supplicant-unavailable
+	fi
+	fails=$((fails + 1))
+	printf '%s %s failed\n' "$fails" "$last" > "$state"
+	[ "$fails" -ge 3 ] && [ "$((now - last))" -ge 90 ] || return 0
+	case "$reason" in
+	gateway-unreachable)
+		result="$(ubus -t 5 call "wpa_supplicant.$ifname" control '{"command":"REASSOCIATE"}' 2>/dev/null | jsonfilter -e '@.result')"
+		if [ "$result" != OK ]; then
+			logger -t ax50-reconnect "$ifname: reassociation unavailable; reloading $radio"
+			wifi reload "$radio" >/dev/null 2>&1
+		else
+			logger -t ax50-reconnect "$ifname: reassociation requested after gateway failure"
+		fi
+		;;
+	dhcp-pending)
+		[ "$fails" -ge 6 ] || return 0
+		logger -t ax50-reconnect "$ifname: retrying DHCP on $network"
+		ifup "$network" >/dev/null 2>&1
+		;;
+	supplicant-unavailable)
+		[ "$fails" -ge 6 ] || return 0
+		logger -t ax50-reconnect "$ifname: supplicant missing; reloading $radio"
+		wifi reload "$radio" >/dev/null 2>&1
+		;;
+	esac
+	printf '0 %s failed\n' "$now" > "$state"
+}
+
+check_all() {
+	network_flush_cache
+	config_load wireless
+	config_foreach check_station wifi-iface
+}
+
+case "$1" in
+check) check_all ;;
+run) while :; do check_all; sleep 10; done ;;
+*) echo 'Usage: ax50-reconnect check|run' >&2; exit 1 ;;
+esac
