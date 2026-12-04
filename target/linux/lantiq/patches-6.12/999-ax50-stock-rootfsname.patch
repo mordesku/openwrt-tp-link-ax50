@@ -1,0 +1,58 @@
+--- a/drivers/mtd/ubi/block.c
++++ b/drivers/mtd/ubi/block.c
+@@ -42,6 +42,7 @@
+ #include <linux/idr.h>
+ #include <asm/div64.h>
+ #include <linux/root_dev.h>
++#include <linux/of.h>
+ 
+ #include "ubi-media.h"
+ #include "ubi.h"
+@@ -54,6 +55,29 @@
+ 
+ /* Maximum number of comma-separated items in the 'block=' parameter */
+ #define UBIBLOCK_PARAM_COUNT 2
++
++/* TP-Link's stock GRX500 bootloader selects the bank by name rather
++ * than passing root= or ubi.block=. Restrict this compatibility path to AX50.
++ */
++static char ax50_rootfs_name[8];
++
++static int __init ax50_rootfs_setup(char *name)
++{
++	if (!of_machine_is_compatible("tplink,archer-ax50-v1") ||
++	    (strcmp(name, "rootfsA") && strcmp(name, "rootfsB")))
++		return 0;
++
++	strscpy(ax50_rootfs_name, name, sizeof(ax50_rootfs_name));
++	return 1;
++}
++__setup("rootfsname=", ax50_rootfs_setup);
++
++static bool ubiblock_is_rootfs(const struct ubi_volume_info *vi)
++{
++	return !strcmp(vi->name, "rootfs") ||
++		(vi->ubi_num == 0 && ax50_rootfs_name[0] &&
++		 !strcmp(vi->name, ax50_rootfs_name));
++}
+ 
+ struct ubiblock_param {
+ 	int ubi_num;
+@@ -433,7 +457,7 @@
+ 		 dev->ubi_num, dev->vol_id, vi->name);
+ 	mutex_unlock(&devices_mutex);
+ 
+-	if (!strcmp(vi->name, "rootfs") &&
++	if (ubiblock_is_rootfs(vi) &&
+ 	    IS_ENABLED(CONFIG_MTD_ROOTFS_ROOT_DEV) &&
+ 	    ROOT_DEV == 0) {
+ 		pr_notice("ubiblock: device ubiblock%d_%d (%s) set to be root filesystem\n",
+@@ -602,7 +626,7 @@
+ 	int ret, is_ubifs;
+ 	struct ubi_volume_desc *desc;
+ 
+-	if (strcmp(vi->name, "rootfs") &&
++	if (!ubiblock_is_rootfs(vi) &&
+ 	    strcmp(vi->name, "fit"))
+ 		return;
+ 
