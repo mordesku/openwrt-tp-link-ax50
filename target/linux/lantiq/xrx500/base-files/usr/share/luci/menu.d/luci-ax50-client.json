@@ -1,0 +1,8 @@
+{
+	"admin/network/ax50_client": {
+		"title": "Wi-Fi client mode",
+		"order": 17,
+		"action": { "type": "view", "path": "network/ax50_client" },
+		"depends": { "acl": [ "luci-ax50-client" ] }
+	}
+}
