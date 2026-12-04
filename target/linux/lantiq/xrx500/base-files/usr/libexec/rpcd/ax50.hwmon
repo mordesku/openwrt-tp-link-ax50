@@ -1,0 +1,28 @@
+#!/bin/sh
+case "$1" in
+list) echo '{"getTemperatures":{}}' ;;
+call)
+	[ "$2" = getTemperatures ] || exit 1
+	. /usr/share/libubox/jshn.sh
+	json_init
+	json_add_array readings
+	for chip in /sys/class/hwmon/hwmon*; do
+		[ -r "$chip/name" ] || continue
+		name="$(cat "$chip/name")"
+		case "$name" in grx500|wave600) ;; *) continue ;; esac
+		for input in "$chip"/temp*_input; do
+			value="$(cat "$input" 2>/dev/null)" || continue
+			case "$value" in ''|*[!0-9-]*) continue ;; esac
+			label="$(cat "${input%_input}_label" 2>/dev/null)"
+			[ -n "$label" ] || label=SoC
+			json_add_object
+			json_add_string chip "$name"
+			json_add_string label "$label"
+			json_add_int millidegrees "$value"
+			json_close_object
+		done
+	done
+	json_close_array
+	json_dump
+	;;
+esac

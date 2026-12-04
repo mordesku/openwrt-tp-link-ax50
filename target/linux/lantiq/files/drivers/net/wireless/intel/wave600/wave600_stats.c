@@ -32,6 +32,7 @@
 #include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/sysfs.h>
+#include <linux/hwmon.h>
 #include "wave600.h"
 #include "wave600_ipc.h"
 
@@ -195,6 +196,33 @@ static void stat_counter_le(const u8 *db, u32 db_size,
 	for (i = unit - 1; i >= 0; i--)
 		v = (v << 8) | db[offset + i];
 	*value = v;
+}
+
+/* Most counters have a station/VAP/radio dimension; element zero alone
+ * can stay idle while a client uses SID 128 or VAP 7. */
+static u64 stat_counter_sum_le(const u8 *db, u32 db_size,
+			       const struct wave600_stats_entry *e)
+{
+	u32 off = stat_entry_offset(e), bytes = stat_entry_bytes(e);
+	u32 unit = stat_entry_unit(e), pos;
+	u32 stride = e->next_idx_offset;
+	u32 count = (u32)stat_entry_dim1(e) * e->dimension2;
+	u64 total = 0;
+
+	if (!stride)
+		stride = unit;
+	if (!unit || unit > 4 || off > db_size || bytes > db_size - off ||
+	    (count && (u64)(count - 1) * stride + unit > db_size - off))
+		return 0;
+	for (pos = 0; pos < count; pos++) {
+		u32 value = 0;
+		int i;
+
+		for (i = unit - 1; i >= 0; i--)
+			value = (value << 8) | db[off + pos * stride + i];
+		total += value;
+	}
+	return total;
 }
 
 static int wave600_stats_send(struct wave600_dev *wdev, u16 req_id, u16 cfm_id,
@@ -626,7 +654,9 @@ void wave600_stats_update_telemetry(struct wave600_dev *wdev)
 	for (r = 0; r < 2; r++) {
 		struct wave600_radio *radio = &wdev->radios[r];
 
-		if (!radio->ap_started)
+		if (!radio->ap_started && !(radio->wdev_net &&
+		    radio->wdev_net->iftype == NL80211_IFTYPE_STATION &&
+		    netif_carrier_ok(radio->ndev)))
 			continue;
 
 		for (i = 0; i < WAVE600_MAX_STATIONS; i++) {
@@ -736,7 +766,12 @@ void wave600_stats_update_telemetry(struct wave600_dev *wdev)
 				if (tx_r > 0)
 					sta->tx_bitrate = tx_r;
 
-				sta->rx_bw = sta->tx_bw;
+				/* The compact RX PHY record supplies a numeric rate, not
+				 * channel width or MCS metadata. TX link adaptation cannot
+				 * describe the last received frame (for example a legacy
+				 * beacon received while transmitting HE80 data). Leave
+				 * RX rate_info at its legacy defaults.
+				 */
 			}
 		}
 	}
@@ -920,6 +955,10 @@ static int wave600_fw_stats_dump(struct wave600_dev *wdev, char *out,
 
 	msleep(500);
 
+	/* Raw table diagnostics above must not consume the sysfs page before
+	 * the actual counters are returned. */
+	n = 0;
+
 	/* GENERAL_STATS counters (subtype = position within the type) */
 	for (i = 0; gen_start + i < (int)(tab_size / sizeof(*tab)); i++) {
 		const struct wave600_stats_entry *e = &tab[gen_start + i];
@@ -936,10 +975,8 @@ static int wave600_fw_stats_dump(struct wave600_dev *wdev, char *out,
 
 		stat_counter_le(mem, db_size, e, &value, raw);
 		n += scnprintf(out + n, out_len - n,
-			       "general[%02d] %-22s raw_sub=%02u off=%-5u unit=%u raw=%02x%02x%02x%02x value=%u\n",
-			       i, name, stat_entry_subtype(e),
-			       stat_entry_offset(e), stat_entry_unit(e),
-			       raw[0], raw[1], raw[2], raw[3], value);
+			       "general[%02d] %s first=%u sum=%llu\n",
+			       i, name, value, stat_counter_sum_le(mem, db_size, e));
 	}
 
 	/* Selected HOSTIF counters (host -> firmware data path) */
@@ -959,10 +996,8 @@ static int wave600_fw_stats_dump(struct wave600_dev *wdev, char *out,
 
 			stat_counter_le(mem, db_size, e, &value, raw);
 			n += scnprintf(out + n, out_len - n,
-				       "hostif[%02d] %-22s raw_sub=%02u off=%-5u unit=%u raw=%02x%02x%02x%02x value=%u\n",
-				       i, name, stat_entry_subtype(e),
-				       stat_entry_offset(e), stat_entry_unit(e),
-				       raw[0], raw[1], raw[2], raw[3], value);
+				       "hostif[%02d] %s first=%u sum=%llu\n",
+				       i, name, value, stat_counter_sum_le(mem, db_size, e));
 		}
 	}
 
@@ -983,11 +1018,9 @@ static int wave600_fw_stats_dump(struct wave600_dev *wdev, char *out,
 
 			stat_counter_le(mem, db_size, e, &value, raw);
 			n += scnprintf(out + n, out_len - n,
-				       "baa[%02d]  %-22s raw_sub=%02u off=%-5u unit=%u raw=%02x%02x%02x%02x value=%u\n",
-				       subtype, stat_baa_named[i].name,
-				       stat_entry_subtype(e),
-				       stat_entry_offset(e), stat_entry_unit(e),
-				       raw[0], raw[1], raw[2], raw[3], value);
+				       "baa[%02d] %s first=%u sum=%llu\n",
+				       subtype, stat_baa_named[i].name, value,
+				       stat_counter_sum_le(mem, db_size, e));
 		}
 	}
 
@@ -1217,9 +1250,83 @@ static ssize_t cal_dump_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(cal_dump);
 
+/* Gen6 UMI_HDK_USER_DEMAND, vendor mhi_umi.h/core.c. Read only:
+ * calibrateMask remains zero; never run on an idle radio or during DFS CAC.
+ */
+static int wave600_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
+			     u32 attr, int channel, long *val)
+{
+	struct wave600_dev *wdev = dev_get_drvdata(dev);
+	struct wave600_radio *radio = &wdev->radios[channel / 3];
+	struct { __le32 temperature[3]; __le32 calibrate_mask; } __packed req = { 0 }, cfm;
+	s32 temperature;
+	int ret;
+
+	if (type != hwmon_temp || attr != hwmon_temp_input)
+		return -EOPNOTSUPP;
+	if (!radio->radio_enabled || !radio->ndev ||
+	    (!radio->ap_started && !netif_carrier_ok(radio->ndev)) ||
+	    radio->cac_in_progress)
+		return -ENODATA;
+	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx, 0x042c, 0x142c,
+				    &req, sizeof(req), &cfm, sizeof(cfm), 2000,
+				    radio->vap_id);
+	if (ret)
+		return ret;
+	temperature = (s32)le32_to_cpu(cfm.temperature[channel % 3]);
+	if (!cfm.temperature[0] && !cfm.temperature[1] && !cfm.temperature[2])
+		return -ENODATA;
+	if (temperature < -40 || temperature > 150)
+		return -ERANGE;
+	*val = temperature * 1000L;
+	return 0;
+}
+
+static int wave600_hwmon_label(struct device *dev, enum hwmon_sensor_types type,
+			      u32 attr, int channel, const char **str)
+{
+	static const char * const labels[] = {
+		"radio0_ant0", "radio0_ant1", "radio0_ant2",
+		"radio1_ant0", "radio1_ant1", "radio1_ant2"
+	};
+	*str = labels[channel];
+	return 0;
+}
+
+static umode_t wave600_hwmon_visible(const void *data, enum hwmon_sensor_types type,
+				     u32 attr, int channel)
+{
+	return 0444;
+}
+
+static const struct hwmon_ops wave600_hwmon_ops = {
+	.is_visible = wave600_hwmon_visible,
+	.read = wave600_hwmon_read,
+	.read_string = wave600_hwmon_label,
+};
+
+static const struct hwmon_channel_info * const wave600_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT | HWMON_T_LABEL,
+		HWMON_T_INPUT | HWMON_T_LABEL, HWMON_T_INPUT | HWMON_T_LABEL,
+		HWMON_T_INPUT | HWMON_T_LABEL, HWMON_T_INPUT | HWMON_T_LABEL,
+		HWMON_T_INPUT | HWMON_T_LABEL),
+	NULL
+};
+
+static const struct hwmon_chip_info wave600_hwmon_chip = {
+	.ops = &wave600_hwmon_ops,
+	.info = wave600_hwmon_info,
+};
+
 int wave600_stats_sysfs_create(struct wave600_dev *wdev)
 {
 	int ret;
+	struct device *hwmon;
+
+	hwmon = devm_hwmon_device_register_with_info(wdev->dev, "wave600", wdev,
+						  &wave600_hwmon_chip, NULL);
+	if (IS_ERR(hwmon))
+		return PTR_ERR(hwmon);
 
 	ret = device_create_file(wdev->dev, &dev_attr_fw_stats);
 	if (ret)

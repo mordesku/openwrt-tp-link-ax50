@@ -65,7 +65,7 @@ $(eval $(call KernelPackage,grx500-switch))
 define KernelPackage/wave600-wifi
   SUBMENU:=$(WIRELESS_MENU)
   TITLE:=Intel/MaxLinear Wave600 (WAV654) Wi-Fi 6 driver
-  DEPENDS:=@TARGET_lantiq_xrx500 +kmod-grx500-switch +@DRIVER_11AC_SUPPORT +@DRIVER_11AX_SUPPORT
+  DEPENDS:=@TARGET_lantiq_xrx500 +kmod-grx500-switch +kmod-hwmon-core +@DRIVER_11AC_SUPPORT +@DRIVER_11AX_SUPPORT
   KCONFIG:= \
     CONFIG_WAVE600_WIFI \
     CONFIG_CFG80211
@@ -80,4 +80,15 @@ define KernelPackage/wave600-wifi/description
 endef
 
 $(eval $(call KernelPackage,wave600-wifi))
+
+define KernelPackage/grx500-hwmon
+  SUBMENU:=Hardware Monitoring Support
+  TITLE:=GRX500 temperature sensor for Archer AX50
+  DEPENDS:=@TARGET_lantiq_xrx500 +kmod-hwmon-core
+  KCONFIG:=CONFIG_SENSORS_GRX500
+  FILES:=$(LINUX_DIR)/drivers/hwmon/grx500_hwmon.ko
+  AUTOLOAD:=$(call AutoProbe,grx500_hwmon)
+endef
+
+$(eval $(call KernelPackage,grx500-hwmon))
 
