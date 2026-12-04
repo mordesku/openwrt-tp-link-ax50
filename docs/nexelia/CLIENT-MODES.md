@@ -91,6 +91,9 @@ IPv6 relaying are not implemented. Full WDS/4addr remains separate work.
 
 The service follows the live wwan device/address after interface events.
 An unconfirmed trial is reverted on boot rather than becoming permanent.
+Both boot paths were tested on the installed client-relay-v2 image: a confirmed
+profile resumed after reboot with verified no-SNAT HTTPS; an unconfirmed trial
+restored routed DHCP/NAT and both offload settings, with no relay process left.
 The real 180-second timer was tested: routed mode returned after 182.9 seconds
 as observed by polling, with `pending=false`. The browser displayed the
 active relay mode at the upstream management address. Confirm/return paths
