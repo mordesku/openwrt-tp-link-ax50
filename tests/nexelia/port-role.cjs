@@ -14,7 +14,7 @@ const uci = {
   set:(pkg,sid,key,value)=>state[sid][key]=value,
   unset:(pkg,sid,key)=>delete state[sid][key],
   add:(pkg,type,sid)=>state[sid]={'.name':sid,'.type':type},
-  remove:(pkg,sid)=>delete state[sid]
+  remove:(pkg,sid)=>{ assert.ok(state[sid], 'Do not delete an absent UCI section'); delete state[sid]; }
 };
 const page = new Function('view','form','uci','rpc','L','_',source)(
   {extend:x=>x},{},uci,{declare:()=>()=>Promise.resolve({})},
@@ -29,6 +29,13 @@ page.setRole('lan');
 assert.deepEqual(state,once,'Repeated save must preserve original settings');
 page.setRole('wan');
 assert.deepEqual(state,original,'Restore missing keys and explicitly disabled WAN6');
+state.br.ports.push('wan');
+state.wan.auto='0'; state.wan.disabled='1';
+page.setRole('wan');
+assert.deepEqual(state.br.ports,original.br.ports,'Manually configured bridge must also restore');
+assert.equal(state.wan.auto,undefined);
+assert.equal(state.wan.disabled,undefined);
+state=structuredClone(original);
 state.wan.device='wan.35';
 const custom=structuredClone(state);
 assert.throws(()=>page.setRole('lan'),/Custom WAN/);

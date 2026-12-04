@@ -53,7 +53,8 @@ return view.extend({
 					else uci.unset('network', sid, key);
 				});
 			});
-			uci.remove('network', 'ax50_ports');
+			if (uci.get('network', 'ax50_ports'))
+				uci.remove('network', 'ax50_ports');
 		}
 		uci.set('network', bridge['.name'], 'ports', ports);
 	},
