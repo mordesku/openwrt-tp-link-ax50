@@ -198,6 +198,33 @@ static void stat_counter_le(const u8 *db, u32 db_size,
 	*value = v;
 }
 
+/* Most counters have a station/VAP/radio dimension; element zero alone
+ * can stay idle while a client uses SID 128 or VAP 7. */
+static u64 stat_counter_sum_le(const u8 *db, u32 db_size,
+			       const struct wave600_stats_entry *e)
+{
+	u32 off = stat_entry_offset(e), bytes = stat_entry_bytes(e);
+	u32 unit = stat_entry_unit(e), pos;
+	u32 stride = e->next_idx_offset;
+	u32 count = (u32)stat_entry_dim1(e) * e->dimension2;
+	u64 total = 0;
+
+	if (!stride)
+		stride = unit;
+	if (!unit || unit > 4 || off > db_size || bytes > db_size - off ||
+	    (count && (u64)(count - 1) * stride + unit > db_size - off))
+		return 0;
+	for (pos = 0; pos < count; pos++) {
+		u32 value = 0;
+		int i;
+
+		for (i = unit - 1; i >= 0; i--)
+			value = (value << 8) | db[off + pos * stride + i];
+		total += value;
+	}
+	return total;
+}
+
 static int wave600_stats_send(struct wave600_dev *wdev, u16 req_id, u16 cfm_id,
 			      dma_addr_t dma, u16 len)
 {
@@ -627,7 +654,9 @@ void wave600_stats_update_telemetry(struct wave600_dev *wdev)
 	for (r = 0; r < 2; r++) {
 		struct wave600_radio *radio = &wdev->radios[r];
 
-		if (!radio->ap_started)
+		if (!radio->ap_started && !(radio->wdev_net &&
+		    radio->wdev_net->iftype == NL80211_IFTYPE_STATION &&
+		    netif_carrier_ok(radio->ndev)))
 			continue;
 
 		for (i = 0; i < WAVE600_MAX_STATIONS; i++) {
@@ -921,6 +950,10 @@ static int wave600_fw_stats_dump(struct wave600_dev *wdev, char *out,
 
 	msleep(500);
 
+	/* Raw table diagnostics above must not consume the sysfs page before
+	 * the actual counters are returned. */
+	n = 0;
+
 	/* GENERAL_STATS counters (subtype = position within the type) */
 	for (i = 0; gen_start + i < (int)(tab_size / sizeof(*tab)); i++) {
 		const struct wave600_stats_entry *e = &tab[gen_start + i];
@@ -937,10 +970,8 @@ static int wave600_fw_stats_dump(struct wave600_dev *wdev, char *out,
 
 		stat_counter_le(mem, db_size, e, &value, raw);
 		n += scnprintf(out + n, out_len - n,
-			       "general[%02d] %-22s raw_sub=%02u off=%-5u unit=%u raw=%02x%02x%02x%02x value=%u\n",
-			       i, name, stat_entry_subtype(e),
-			       stat_entry_offset(e), stat_entry_unit(e),
-			       raw[0], raw[1], raw[2], raw[3], value);
+			       "general[%02d] %s first=%u sum=%llu\n",
+			       i, name, value, stat_counter_sum_le(mem, db_size, e));
 	}
 
 	/* Selected HOSTIF counters (host -> firmware data path) */
@@ -960,10 +991,8 @@ static int wave600_fw_stats_dump(struct wave600_dev *wdev, char *out,
 
 			stat_counter_le(mem, db_size, e, &value, raw);
 			n += scnprintf(out + n, out_len - n,
-				       "hostif[%02d] %-22s raw_sub=%02u off=%-5u unit=%u raw=%02x%02x%02x%02x value=%u\n",
-				       i, name, stat_entry_subtype(e),
-				       stat_entry_offset(e), stat_entry_unit(e),
-				       raw[0], raw[1], raw[2], raw[3], value);
+				       "hostif[%02d] %s first=%u sum=%llu\n",
+				       i, name, value, stat_counter_sum_le(mem, db_size, e));
 		}
 	}
 
@@ -984,11 +1013,9 @@ static int wave600_fw_stats_dump(struct wave600_dev *wdev, char *out,
 
 			stat_counter_le(mem, db_size, e, &value, raw);
 			n += scnprintf(out + n, out_len - n,
-				       "baa[%02d]  %-22s raw_sub=%02u off=%-5u unit=%u raw=%02x%02x%02x%02x value=%u\n",
-				       subtype, stat_baa_named[i].name,
-				       stat_entry_subtype(e),
-				       stat_entry_offset(e), stat_entry_unit(e),
-				       raw[0], raw[1], raw[2], raw[3], value);
+				       "baa[%02d] %s first=%u sum=%llu\n",
+				       subtype, stat_baa_named[i].name, value,
+				       stat_counter_sum_le(mem, db_size, e));
 		}
 	}
 
