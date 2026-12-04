@@ -766,7 +766,12 @@ void wave600_stats_update_telemetry(struct wave600_dev *wdev)
 				if (tx_r > 0)
 					sta->tx_bitrate = tx_r;
 
-				sta->rx_bw = sta->tx_bw;
+				/* The compact RX PHY record supplies a numeric rate, not
+				 * channel width or MCS metadata. TX link adaptation cannot
+				 * describe the last received frame (for example a legacy
+				 * beacon received while transmitting HE80 data). Leave
+				 * RX rate_info at its legacy defaults.
+				 */
 			}
 		}
 	}
