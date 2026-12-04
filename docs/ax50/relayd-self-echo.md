@@ -2,12 +2,16 @@
 
 ## English
 
-On AX50 v1 EU (Linux 6.12.112, Wave600 STA), the upstream Wi-Fi path reflected
-some relayed ARP broadcasts with the station interface's own Ethernet source
-address. relayd processed them again and emitted a reply/gratuitous ARP into
+On AX50 v1 EU (Linux 6.12.112, Wave600 STA), relayd received ARP frames carrying
+the receiving interface's own Ethernet source address. It processed them and
+emitted a reply/gratuitous ARP into
 the client's LAN. Windows event 4199 then reported its newly leased upstream
 address as conflicting with the AX50 bridge MAC. DHCP passed, but the client
 discarded the address before it could carry application traffic.
+
+The debug log establishes local-source frame processing, but does not
+distinguish kernel-generated outgoing frames from reflected incoming frames.
+The filter covers both; the test does not establish an upstream AP defect.
 
 The patch ignores frames whose Ethernet source equals the receiving relay
 interface's own MAC, in both ARP and IP/broadcast receive paths. It also checks
@@ -35,7 +39,7 @@ See [client profiles](../nexelia/CLIENT-MODES.md).
 
 ## Polski
 
-Odbite przez Wi-Fi ramki ARP trafiały ponownie do relayd. W rezultacie AX50
+Ramki ARP z własnym źródłowym MAC interfejsu trafiały do relayd. W rezultacie AX50
 informował laptop o jego własnym nowym adresie przez MAC mostu, a Windows
 wykrywał konflikt i odrzucał dzierżawę. Poprawka odrzuca takie ramki z własnym
 adresem źródłowym na obu ścieżkach odbioru. Nie wyłączano wykrywania konfliktów
