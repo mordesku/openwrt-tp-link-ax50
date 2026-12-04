@@ -58,8 +58,16 @@ and recovered HTTPS after clearing the fault. This was not a physical AP
 outage test. On the new image the service was enabled and healthy; the fault
 injection was not repeated.
 
-Known limitations: client data still uses/reports legacy rates, so HT/VHT/HE
-performance is unfinished. A separate AP5GHz/VAP cleanup experiment lost
-management access and required a physical restart; that experiment and the
-failed HT changes are excluded. AP2.4 WPA3 data was checked on the earlier
-combined kernel, not on this exact release. No multi-day stability claim.
+Current HT20 follow-up (combined firmware source e39aaa4, installed/read back
+in bank A on 4 December): actual download/upload passed on both bands, with
+radio-byte-counter verification, HT MCS rates up to144.4Mb/s and three repeated
+reassociations per band. Explicit disable_ht returned to legacy rates with
+working data and HT was restored. PAE forwarding/session cleanup passed on
+both bands after flashing. Factory B remained unchanged. See
+[HT20 validation](../nexelia/HT20-VALIDATION.md).
+
+HT40/VHT/HE and aggregation/performance analysis remain unfinished. A separate
+AP5GHz/VAP cleanup experiment lost management access and required a physical
+restart; that cleanup experiment remains excluded. AP2.4 WPA3 data was checked
+on an earlier combined kernel, not on this exact release. No multi-day
+stability or physical AP-outage recovery claim is made.
