@@ -1028,6 +1028,17 @@ int wave600_send_set_sta_bss(struct wave600_radio *radio, struct cfg80211_bss *b
 	rcu_read_lock();
 	ies = rcu_dereference(bss->ies);
 	if (ies) {
+		const u8 *ht_ie = cfg80211_find_ie(WLAN_EID_HT_CAPABILITY, ies->data, ies->len);
+
+		if (ht_ie && ht_ie[1] >= sizeof(struct ieee80211_ht_cap)) {
+			const struct ieee80211_ht_cap *ht = (const void *)(ht_ie + 2);
+
+			/* Both the VAP and its AP peer need HT enabled. Otherwise
+			 * association works but received HT data is discarded. */
+			p.flags |= W600_VAP_FLAG_HT;
+			p.tx_mcs_bitmask[0] = ht->mcs.rx_mask[0];
+			p.tx_mcs_bitmask[1] = ht->mcs.rx_mask[1];
+		}
 		for_each_element(elem, ies->data, ies->len) {
 			if (elem->id != WLAN_EID_SUPP_RATES && elem->id != WLAN_EID_EXT_SUPP_RATES)
 				continue;

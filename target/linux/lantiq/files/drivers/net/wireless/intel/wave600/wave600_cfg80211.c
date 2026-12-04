@@ -489,7 +489,7 @@ static int wave600_cfg80211_set_channel(struct wiphy *wiphy,
 		 chan, low_chan, primary_idx, width);
 
 	/* Hot channel change: vendor sends SET_CHAN with switch_type=ST_NORMAL.
-	 * Do NOT send TPC commands here — vendor only reloads TPC during
+	 * Do NOT send TPC commands here Ă˘â‚¬â€ť vendor only reloads TPC during
 	 * start_ap; sending SET_TPC on hot channel change can crash the LM0
 	 * core in PowerAdaptation.c:1717. */
 	ret = wave600_send_set_chan(radio, low_chan, width, primary_idx,
@@ -1019,7 +1019,8 @@ static void wave600_mlme_rx_work(struct work_struct *work)
 
 			wiphy_lock(radio->wiphy);
 			if (radio->wdev_net->iftype == NL80211_IFTYPE_STATION) {
-				if (ieee80211_is_assoc_resp(mgmt->frame_control) &&
+				if ((ieee80211_is_assoc_resp(mgmt->frame_control) ||
+				     ieee80211_is_reassoc_resp(mgmt->frame_control)) &&
 				    radio->assoc_bss &&
 				    skb->len >= offsetof(struct ieee80211_mgmt, u.assoc_resp.variable) &&
 				    ether_addr_equal(mgmt->bssid, radio->assoc_bss->bssid)) {
@@ -1029,12 +1030,42 @@ static void wave600_mlme_rx_work(struct work_struct *work)
 					int ret = 0;
 
 					if (le16_to_cpu(mgmt->u.assoc_resp.status_code) == WLAN_STATUS_SUCCESS) {
+						u8 peer_rates[32];
 						struct station_parameters params = {
 							.aid = le16_to_cpu(mgmt->u.assoc_resp.aid) & 0x3fff,
 						};
 
 						if (radio->sta_use_mfp)
 							params.sta_flags_set |= BIT(NL80211_STA_FLAG_MFP);
+						/* FullMAC must populate peer capabilities itself;
+						 * cfg80211 does not construct mac80211's sta state. */
+						{
+							const u8 *ies = mgmt->u.assoc_resp.variable;
+							size_t len = skb->len - offsetof(struct ieee80211_mgmt, u.assoc_resp.variable);
+							const u8 *ie;
+
+							ie = cfg80211_find_ie(WLAN_EID_SUPP_RATES, ies, len);
+							if (ie) {
+								size_t n = min_t(size_t, ie[1], sizeof(peer_rates));
+
+								memcpy(peer_rates, ie + 2, n);
+								params.link_sta_params.supported_rates_len = n;
+							}
+							ie = cfg80211_find_ie(WLAN_EID_EXT_SUPP_RATES, ies, len);
+							if (ie) {
+								size_t n = params.link_sta_params.supported_rates_len;
+								size_t extra = min_t(size_t, ie[1], sizeof(peer_rates) - n);
+
+								memcpy(peer_rates + n, ie + 2, extra);
+								params.link_sta_params.supported_rates_len += extra;
+							}
+							params.link_sta_params.supported_rates = peer_rates;
+							ie = cfg80211_find_ie(WLAN_EID_HT_CAPABILITY, ies, len);
+							if (radio->sta_ht_enabled && ie &&
+							    ie[1] >= sizeof(struct ieee80211_ht_cap))
+								params.link_sta_params.ht_capa = (const void *)(ie + 2);
+
+						}
 						ret = wave600_cfg80211_add_station(radio->wiphy,
 							radio->ndev, mgmt->bssid, &params);
 					}
@@ -1183,6 +1214,11 @@ static int wave600_cfg80211_auth(struct wiphy *wiphy, struct net_device *ndev,
 		ret = wave600_send_set_wmm_params(radio);
 		if (ret)
 			return ret;
+		/* STA needs the same traffic-stream initialization as AP mode. */
+		ret = wave600_send_ts_vap_configure(radio, 1, 1, 64);
+		if (ret)
+			return ret;
+		dev_dbg(radio->wdev->dev, "STA traffic streams configured\n");
 		radio->sta_bss_ready = true;
 		dev_info(radio->wdev->dev, "Radio %u STA BSS configured on VAP %u\n",
 			radio->radio_idx, radio->vap_id);
@@ -1234,6 +1270,15 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 	const struct element *ssid;
 	const struct cfg80211_bss_ies *ies;
 	u8 ssid_buf[IEEE80211_MAX_SSID_LEN], ssid_len = 0;
+	struct ieee80211_ht_cap ht_cap = {};
+	struct ieee80211_supported_band *sband;
+	bool add_ht = false;
+	bool add_wmm = false;
+	bool ht_enabled = false;
+	bool is_2g;
+	static const u8 ext_rates_2g[] = { 48, 72, 96, 108 };
+	static const u8 wmm_info[] = { WLAN_EID_VENDOR_SPECIFIC, 7,
+		0x00, 0x50, 0xf2, 2, 0, 1, 0 };
 	u8 *pos;
 	static const u8 rates_5g[] = { 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108 };
 	static const u8 rates_2g[] = { 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36 };
@@ -1244,7 +1289,7 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 	if (!req || !req->bss || !radio->auth_sid_valid || radio->assoc_bss ||
 	    !ether_addr_equal(req->bss->bssid, radio->auth_sid_bssid))
 		return -EINVAL;
-	if (req->prev_bssid || req->ap_mld_addr || req->ie_len > 2048 ||
+	if (req->ap_mld_addr || req->ie_len > 2048 ||
 	    (req->ie_len && !req->ie))
 		return -EOPNOTSUPP;
 	rcu_read_lock();
@@ -1254,27 +1299,60 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 		ssid_len = ssid->datalen;
 		memcpy(ssid_buf, ssid->data, ssid_len);
 	}
+	is_2g = req->bss->channel->band == NL80211_BAND_2GHZ;
+	sband = wiphy->bands[req->bss->channel->band];
+	if (ies && sband && sband->ht_cap.ht_supported &&
+	    !(req->flags & ASSOC_REQ_DISABLE_HT) &&
+	    cfg80211_find_ie(WLAN_EID_HT_CAPABILITY, ies->data, ies->len))
+		ht_enabled = true;
+	if (ies && cfg80211_find_vendor_ie(0x0050f2, 2, ies->data, ies->len))
+		add_wmm = !cfg80211_find_vendor_ie(0x0050f2, 2, req->ie, req->ie_len);
+	if (ht_enabled &&
+	    !cfg80211_find_ie(WLAN_EID_HT_CAPABILITY, req->ie, req->ie_len)) {
+		/* Channel setup currently starts at HT20; do not promise HT40
+		 * until secondary-channel/width negotiation is implemented. */
+		ht_cap.cap_info = cpu_to_le16((sband->ht_cap.cap |
+			IEEE80211_HT_CAP_SM_PS) &
+			~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_40 |
+			  IEEE80211_HT_CAP_DSSSCCK40));
+		ht_cap.ampdu_params_info = sband->ht_cap.ampdu_factor |
+			(sband->ht_cap.ampdu_density << 2);
+		ht_cap.mcs = sband->ht_cap.mcs;
+		ht_cap.mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
+		add_ht = true;
+	}
 	rcu_read_unlock();
 	if (!ssid_len)
 		return -EINVAL;
-	len = offsetof(struct ieee80211_mgmt, u.assoc_req.variable) +
-		2 + ssid_len + 10 + req->ie_len;
+	len = (req->prev_bssid ?
+		offsetof(struct ieee80211_mgmt, u.reassoc_req.variable) :
+		offsetof(struct ieee80211_mgmt, u.assoc_req.variable)) +
+		2 + ssid_len + 10 + req->ie_len + (add_ht ? 2 + sizeof(ht_cap) : 0) +
+		(add_wmm ? sizeof(wmm_info) : 0) +
+		(is_2g ? 2 + sizeof(ext_rates_2g) : 0);
 	if (len > WAVE600_DMA_MGMT_BUF_SIZE)
 		return -EMSGSIZE;
 	frame = kzalloc(len, GFP_KERNEL);
 	if (!frame)
 		return -ENOMEM;
-	frame->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_ASSOC_REQ);
+	frame->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
+		(req->prev_bssid ? IEEE80211_STYPE_REASSOC_REQ : IEEE80211_STYPE_ASSOC_REQ));
 	ether_addr_copy(frame->da, req->bss->bssid);
 	ether_addr_copy(frame->sa, ndev->dev_addr);
 	ether_addr_copy(frame->bssid, req->bss->bssid);
 	radio->is_secure = req->crypto.n_ciphers_pairwise > 0;
 	radio->sta_use_mfp = req->use_mfp;
+	radio->sta_ht_enabled = ht_enabled;
 	frame->u.assoc_req.capab_info = cpu_to_le16(WLAN_CAPABILITY_ESS |
 		WLAN_CAPABILITY_SHORT_SLOT_TIME |
 		(radio->is_secure ? WLAN_CAPABILITY_PRIVACY : 0));
 	frame->u.assoc_req.listen_interval = cpu_to_le16(10);
-	pos = frame->u.assoc_req.variable;
+	if (req->prev_bssid) {
+		ether_addr_copy(frame->u.reassoc_req.current_ap, req->prev_bssid);
+		pos = frame->u.reassoc_req.variable;
+	} else {
+		pos = frame->u.assoc_req.variable;
+	}
 	*pos++ = WLAN_EID_SSID;
 	*pos++ = ssid_len;
 	memcpy(pos, ssid_buf, ssid_len);
@@ -1284,8 +1362,24 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 	rates = req->bss->channel->band == NL80211_BAND_5GHZ ? rates_5g : rates_2g;
 	memcpy(pos, rates, 8);
 	pos += 8;
-	if (req->ie_len)
+	if (is_2g) {
+		*pos++ = WLAN_EID_EXT_SUPP_RATES;
+		*pos++ = sizeof(ext_rates_2g);
+		memcpy(pos, ext_rates_2g, sizeof(ext_rates_2g));
+		pos += sizeof(ext_rates_2g);
+	}
+	if (req->ie_len) {
 		memcpy(pos, req->ie, req->ie_len);
+		pos += req->ie_len;
+	}
+	if (add_ht) {
+		*pos++ = WLAN_EID_HT_CAPABILITY;
+		*pos++ = sizeof(ht_cap);
+		memcpy(pos, &ht_cap, sizeof(ht_cap));
+		pos += sizeof(ht_cap);
+	}
+	if (add_wmm)
+		memcpy(pos, wmm_info, sizeof(wmm_info));
 	cfg80211_ref_bss(wiphy, req->bss);
 	radio->assoc_bss = req->bss;
 	ret = wave600_dma_mgmt_tx(radio, (u8 *)frame, len);
