@@ -300,6 +300,8 @@ struct wave600_umi_ts_vap_configure {
 	u8 enable_ba;
 	u8 amsdu_support;
 	__le32 window_size;
+	u8 status;
+	u8 reserved[3];
 } __packed;
 
 /* Vendor UMI_MSDU_IN_AMSDU_CONFIG (0x0466) */

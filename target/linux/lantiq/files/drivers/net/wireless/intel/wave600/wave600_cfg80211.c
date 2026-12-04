@@ -944,7 +944,8 @@ static int wave600_cfg80211_get_channel(struct wiphy *wiphy,
 {
 	struct wave600_radio *radio = wave600_wiphy_to_radio(wiphy);
 
-	if (!radio || !radio->ap_started || !radio->chandef.chan)
+	if (!radio || !radio->chandef.chan ||
+	    (!radio->ap_started && !netif_carrier_ok(radio->ndev)))
 		return -EOPNOTSUPP;
 
 	*chandef = radio->chandef;
@@ -1064,6 +1065,16 @@ static void wave600_mlme_rx_work(struct work_struct *work)
 							if (radio->sta_ht_enabled && ie &&
 							    ie[1] >= sizeof(struct ieee80211_ht_cap))
 								params.link_sta_params.ht_capa = (const void *)(ie + 2);
+							ie = cfg80211_find_ie(WLAN_EID_VHT_CAPABILITY, ies, len);
+							if (radio->sta_vht_enabled && ie &&
+							    ie[1] >= sizeof(struct ieee80211_vht_cap))
+								params.link_sta_params.vht_capa = (const void *)(ie + 2);
+							ie = cfg80211_find_ext_ie(WLAN_EID_EXT_HE_CAPABILITY, ies, len);
+							if (radio->sta_he_enabled && ie && ie[1] > 1 &&
+							    ieee80211_he_capa_size_ok(ie + 3, ie[1] - 1)) {
+								params.link_sta_params.he_capa = (const void *)(ie + 3);
+								params.link_sta_params.he_capa_len = ie[1] - 1;
+							}
 
 						}
 						ret = wave600_cfg80211_add_station(radio->wiphy,
@@ -1271,6 +1282,14 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 	const struct cfg80211_bss_ies *ies;
 	u8 ssid_buf[IEEE80211_MAX_SSID_LEN], ssid_len = 0;
 	struct ieee80211_ht_cap ht_cap = {};
+	struct ieee80211_vht_cap vht_cap = {};
+	const struct ieee80211_sta_he_cap *he;
+	u8 he_data[sizeof(struct ieee80211_he_cap_elem) + 4];
+	bool he_enabled = false, add_he = false;
+	struct cfg80211_chan_def chandef;
+	const u8 *ht_op, *vht_op;
+	u8 chan_num, width, low_chan, primary_idx;
+	bool vht_enabled = false, add_vht = false, ht40_allowed;
 	struct ieee80211_supported_band *sband;
 	bool add_ht = false;
 	bool add_wmm = false;
@@ -1284,7 +1303,7 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 	static const u8 rates_2g[] = { 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36 };
 	const u8 *rates;
 	size_t len;
-	int ret;
+	int ret, cap_idx;
 
 	if (!req || !req->bss || !radio->auth_sid_valid || radio->assoc_bss ||
 	    !ether_addr_equal(req->bss->bssid, radio->auth_sid_bssid))
@@ -1301,24 +1320,115 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 	}
 	is_2g = req->bss->channel->band == NL80211_BAND_2GHZ;
 	sband = wiphy->bands[req->bss->channel->band];
+	he = ieee80211_get_he_iftype_cap(sband, NL80211_IFTYPE_STATION);
+	ht40_allowed = sband && (sband->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) &&
+		(!(le16_to_cpu(req->ht_capa_mask.cap_info) & IEEE80211_HT_CAP_SUP_WIDTH_20_40) ||
+		 (le16_to_cpu(req->ht_capa.cap_info) & IEEE80211_HT_CAP_SUP_WIDTH_20_40));
+	cfg80211_chandef_create(&chandef, req->bss->channel, NL80211_CHAN_HT20);
 	if (ies && sband && sband->ht_cap.ht_supported &&
 	    !(req->flags & ASSOC_REQ_DISABLE_HT) &&
 	    cfg80211_find_ie(WLAN_EID_HT_CAPABILITY, ies->data, ies->len))
 		ht_enabled = true;
 	if (ies && cfg80211_find_vendor_ie(0x0050f2, 2, ies->data, ies->len))
 		add_wmm = !cfg80211_find_vendor_ie(0x0050f2, 2, req->ie, req->ie_len);
+	if (ht_enabled && he && he->has_he && !(req->flags & ASSOC_REQ_DISABLE_HE)) {
+		const u8 *ap_he = cfg80211_find_ext_ie(WLAN_EID_EXT_HE_CAPABILITY, ies->data, ies->len);
+
+		if (ap_he && ap_he[1] > 1 && ieee80211_he_capa_size_ok(ap_he + 3, ap_he[1] - 1)) {
+			struct ieee80211_he_cap_elem elem = he->he_cap_elem;
+
+			/* Width negotiation currently stops at 80 MHz; emit only its MCS maps. */
+			elem.phy_cap_info[0] &=
+				~(IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G |
+				  IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G);
+			elem.phy_cap_info[6] &= ~IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT;
+			memcpy(he_data, &elem, sizeof(elem));
+			memcpy(he_data + sizeof(elem), &he->he_mcs_nss_supp.rx_mcs_80, 2);
+			memcpy(he_data + sizeof(elem) + 2, &he->he_mcs_nss_supp.tx_mcs_80, 2);
+			he_enabled = true;
+			add_he = !cfg80211_find_ext_ie(WLAN_EID_EXT_HE_CAPABILITY, req->ie, req->ie_len);
+		}
+	}
+	if (ht_enabled && !is_2g && sband->vht_cap.vht_supported &&
+	    !(req->flags & ASSOC_REQ_DISABLE_VHT) &&
+	    cfg80211_find_ie(WLAN_EID_VHT_CAPABILITY, ies->data, ies->len))
+		vht_enabled = true;
+	ht_op = ies ? cfg80211_find_ie(WLAN_EID_HT_OPERATION, ies->data, ies->len) : NULL;
+	if (ht_enabled && ht_op && ht_op[1] >= sizeof(struct ieee80211_ht_operation) &&
+	    ht40_allowed) {
+		const struct ieee80211_ht_operation *op = (const void *)(ht_op + 2);
+		u8 secondary = op->ht_param & IEEE80211_HT_PARAM_CHA_SEC_OFFSET;
+
+		if ((op->ht_param & IEEE80211_HT_PARAM_CHAN_WIDTH_ANY) &&
+		    (secondary == IEEE80211_HT_PARAM_CHA_SEC_ABOVE ||
+		     secondary == IEEE80211_HT_PARAM_CHA_SEC_BELOW)) {
+			chandef.width = NL80211_CHAN_WIDTH_40;
+			chandef.center_freq1 = chandef.chan->center_freq +
+				(secondary == IEEE80211_HT_PARAM_CHA_SEC_ABOVE ? 10 : -10);
+		}
+	}
+	vht_op = ies ? cfg80211_find_ie(WLAN_EID_VHT_OPERATION, ies->data, ies->len) : NULL;
+	if (vht_enabled && vht_op && vht_op[1] >= sizeof(struct ieee80211_vht_operation) &&
+	    ht40_allowed) {
+		const struct ieee80211_vht_operation *op = (const void *)(vht_op + 2);
+
+		/* Start with the primary 80 MHz segment, including revised 160 MHz IEs. */
+		if (op->chan_width == IEEE80211_VHT_CHANWIDTH_80MHZ && op->center_freq_seg0_idx) {
+			chandef.width = NL80211_CHAN_WIDTH_80;
+			chandef.center_freq1 = ieee80211_channel_to_frequency(op->center_freq_seg0_idx,
+								 NL80211_BAND_5GHZ);
+		}
+	}
+	if (!cfg80211_chandef_valid(&chandef) ||
+	    !cfg80211_chandef_usable(wiphy, &chandef, IEEE80211_CHAN_DISABLED))
+		cfg80211_chandef_create(&chandef, req->bss->channel, NL80211_CHAN_HT20);
+	if (vht_enabled && !cfg80211_find_ie(WLAN_EID_VHT_CAPABILITY, req->ie, req->ie_len)) {
+		vht_cap.vht_cap_info = cpu_to_le32(sband->vht_cap.cap &
+			~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK | IEEE80211_VHT_CAP_SHORT_GI_160));
+		vht_cap.supp_mcs = sband->vht_cap.vht_mcs;
+		for (cap_idx = 0; cap_idx < sizeof(vht_cap); cap_idx++) {
+			u8 *cap = (u8 *)&vht_cap;
+			const u8 *mask = (const u8 *)&req->vht_capa_mask;
+			const u8 *override = (const u8 *)&req->vht_capa;
+
+			cap[cap_idx] = (cap[cap_idx] & ~mask[cap_idx]) |
+				(override[cap_idx] & mask[cap_idx]);
+		}
+		vht_cap.vht_cap_info &= cpu_to_le32(sband->vht_cap.cap &
+			~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK | IEEE80211_VHT_CAP_SHORT_GI_160));
+		vht_cap.supp_mcs.rx_mcs_map |= cpu_to_le16(0xfff0);
+		vht_cap.supp_mcs.tx_mcs_map |= cpu_to_le16(0xfff0);
+		add_vht = true;
+	}
 	if (ht_enabled &&
 	    !cfg80211_find_ie(WLAN_EID_HT_CAPABILITY, req->ie, req->ie_len)) {
-		/* Channel setup currently starts at HT20; do not promise HT40
-		 * until secondary-channel/width negotiation is implemented. */
+		/* Advertise only the selected HT width; VHT is limited to 80 MHz. */
 		ht_cap.cap_info = cpu_to_le16((sband->ht_cap.cap |
 			IEEE80211_HT_CAP_SM_PS) &
 			~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_40 |
 			  IEEE80211_HT_CAP_DSSSCCK40));
+		if (chandef.width != NL80211_CHAN_WIDTH_20)
+			ht_cap.cap_info |= cpu_to_le16(sband->ht_cap.cap &
+				(IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_40 |
+				 IEEE80211_HT_CAP_DSSSCCK40));
 		ht_cap.ampdu_params_info = sband->ht_cap.ampdu_factor |
 			(sband->ht_cap.ampdu_density << 2);
 		ht_cap.mcs = sband->ht_cap.mcs;
 		ht_cap.mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
+		for (cap_idx = 0; cap_idx < sizeof(ht_cap); cap_idx++) {
+			u8 *cap = (u8 *)&ht_cap;
+			const u8 *mask = (const u8 *)&req->ht_capa_mask;
+			const u8 *override = (const u8 *)&req->ht_capa;
+
+			cap[cap_idx] = (cap[cap_idx] & ~mask[cap_idx]) |
+				(override[cap_idx] & mask[cap_idx]);
+		}
+		ht_cap.cap_info &= cpu_to_le16(sband->ht_cap.cap | IEEE80211_HT_CAP_SM_PS);
+		if (chandef.width == NL80211_CHAN_WIDTH_20)
+			ht_cap.cap_info &= cpu_to_le16(~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+				IEEE80211_HT_CAP_SGI_40 | IEEE80211_HT_CAP_DSSSCCK40));
+		for (cap_idx = 0; cap_idx < sizeof(ht_cap.mcs.rx_mask); cap_idx++)
+			ht_cap.mcs.rx_mask[cap_idx] &= sband->ht_cap.mcs.rx_mask[cap_idx];
 		add_ht = true;
 	}
 	rcu_read_unlock();
@@ -1329,6 +1439,8 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 		offsetof(struct ieee80211_mgmt, u.assoc_req.variable)) +
 		2 + ssid_len + 10 + req->ie_len + (add_ht ? 2 + sizeof(ht_cap) : 0) +
 		(add_wmm ? sizeof(wmm_info) : 0) +
+		(add_vht ? 2 + sizeof(vht_cap) : 0) +
+		(add_he ? 3 + sizeof(he_data) : 0) +
 		(is_2g ? 2 + sizeof(ext_rates_2g) : 0);
 	if (len > WAVE600_DMA_MGMT_BUF_SIZE)
 		return -EMSGSIZE;
@@ -1343,6 +1455,8 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 	radio->is_secure = req->crypto.n_ciphers_pairwise > 0;
 	radio->sta_use_mfp = req->use_mfp;
 	radio->sta_ht_enabled = ht_enabled;
+	radio->sta_vht_enabled = vht_enabled;
+	radio->sta_he_enabled = he_enabled;
 	frame->u.assoc_req.capab_info = cpu_to_le16(WLAN_CAPABILITY_ESS |
 		WLAN_CAPABILITY_SHORT_SLOT_TIME |
 		(radio->is_secure ? WLAN_CAPABILITY_PRIVACY : 0));
@@ -1378,8 +1492,33 @@ static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 		memcpy(pos, &ht_cap, sizeof(ht_cap));
 		pos += sizeof(ht_cap);
 	}
+	if (add_vht) {
+		*pos++ = WLAN_EID_VHT_CAPABILITY;
+		*pos++ = sizeof(vht_cap);
+		memcpy(pos, &vht_cap, sizeof(vht_cap));
+		pos += sizeof(vht_cap);
+	}
+	if (add_he) {
+		*pos++ = WLAN_EID_EXTENSION;
+		*pos++ = 1 + sizeof(he_data);
+		*pos++ = WLAN_EID_EXT_HE_CAPABILITY;
+		memcpy(pos, he_data, sizeof(he_data));
+		pos += sizeof(he_data);
+	}
 	if (add_wmm)
 		memcpy(pos, wmm_info, sizeof(wmm_info));
+	ret = wave600_chandef_to_params(radio, &chandef, &chan_num, &width,
+				       &low_chan, &primary_idx);
+	if (!ret)
+		ret = wave600_send_set_chan(radio, low_chan, width, primary_idx,
+					    W600_SWITCH_TYPE_NORMAL, 0);
+	if (ret) {
+		kfree(frame);
+		return ret;
+	}
+	radio->chandef = chandef;
+	dev_info(radio->wdev->dev, "STA channel: primary=%u width=%u center=%u VHT=%u\n",
+		 chan_num, width, chandef.center_freq1, vht_enabled);
 	cfg80211_ref_bss(wiphy, req->bss);
 	radio->assoc_bss = req->bss;
 	ret = wave600_dma_mgmt_tx(radio, (u8 *)frame, len);

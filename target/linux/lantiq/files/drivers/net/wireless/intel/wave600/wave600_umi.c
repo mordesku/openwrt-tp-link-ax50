@@ -743,7 +743,7 @@ int wave600_send_ts_vap_configure(struct wave600_radio *radio,
 				  u32 window_size)
 {
 	struct wave600_dev *wdev = radio->wdev;
-	struct wave600_umi_ts_vap_configure p;
+	struct wave600_umi_ts_vap_configure p, cfm;
 	int ret;
 
 	memset(&p, 0, sizeof(p));
@@ -756,12 +756,18 @@ int wave600_send_ts_vap_configure(struct wave600_radio *radio,
 	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
 				    WAVE600_UM_MAN_TS_VAP_CONFIGURE_REQ,
 				    WAVE600_MC_MAN_TS_VAP_CONFIGURE_CFM,
-				    &p, sizeof(p), NULL, 0, 5000,
+				    &p, sizeof(p), &cfm, sizeof(cfm), 5000,
 				    radio->vap_id);
 	if (ret) {
 		dev_warn(wdev->dev, "Radio %u TS_VAP_CONFIGURE (0x0465) failed: %d\n",
 			 radio->radio_idx, ret);
 		return ret;
+	}
+
+	if (cfm.status) {
+		dev_warn(wdev->dev, "Radio %u TS_VAP_CONFIGURE rejected: %u\n",
+			 radio->radio_idx, cfm.status);
+		return -EIO;
 	}
 
 	dev_info(wdev->dev, "Radio %u TS_VAP_CONFIGURE (0x0465): BA=%u AMSDU=%u win=%u\n",
@@ -1038,6 +1044,34 @@ int wave600_send_set_sta_bss(struct wave600_radio *radio, struct cfg80211_bss *b
 			p.flags |= W600_VAP_FLAG_HT;
 			p.tx_mcs_bitmask[0] = ht->mcs.rx_mask[0];
 			p.tx_mcs_bitmask[1] = ht->mcs.rx_mask[1];
+		}
+		if (bss->channel->band == NL80211_BAND_5GHZ &&
+		    cfg80211_find_ie(WLAN_EID_VHT_CAPABILITY, ies->data, ies->len)) {
+			const struct ieee80211_sta_vht_cap *vht =
+				&radio->wiphy->bands[NL80211_BAND_5GHZ]->vht_cap;
+
+			p.flags |= W600_VAP_FLAG_VHT;
+			memcpy(p.vht_mcs_nss, &vht->vht_mcs, sizeof(p.vht_mcs_nss));
+		}
+		{
+			const u8 *he_ie = cfg80211_find_ext_ie(WLAN_EID_EXT_HE_CAPABILITY, ies->data, ies->len);
+			const u8 *op_ie = cfg80211_find_ext_ie(WLAN_EID_EXT_HE_OPERATION, ies->data, ies->len);
+			const struct ieee80211_sta_he_cap *he = ieee80211_get_he_iftype_cap(
+				radio->wiphy->bands[bss->channel->band], NL80211_IFTYPE_STATION);
+
+			if (he && he_ie && he_ie[1] > 1 &&
+			    ieee80211_he_capa_size_ok(he_ie + 3, he_ie[1] - 1)) {
+				p.flags |= W600_VAP_FLAG_HE;
+				memcpy(p.he_mcs_nss, &he->he_mcs_nss_supp.rx_mcs_80, 2);
+				memcpy(p.he_mcs_nss + 2, &he->he_mcs_nss_supp.tx_mcs_80, 2);
+				if (op_ie && op_ie[1] >= 1 + sizeof(struct ieee80211_he_operation)) {
+					const struct ieee80211_he_operation *op = (const void *)(op_ie + 3);
+
+					p.he_bss_color = (le32_to_cpu(op->he_oper_params) &
+						IEEE80211_HE_OPERATION_BSS_COLOR_MASK) >>
+						IEEE80211_HE_OPERATION_BSS_COLOR_OFFSET;
+				}
+			}
 		}
 		for_each_element(elem, ies->data, ies->len) {
 			if (elem->id != WLAN_EID_SUPP_RATES && elem->id != WLAN_EID_EXT_SUPP_RATES)

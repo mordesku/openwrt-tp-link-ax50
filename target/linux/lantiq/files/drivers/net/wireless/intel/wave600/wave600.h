@@ -190,6 +190,8 @@ struct wave600_radio {
 	bool sta_bss_ready;
 	bool sta_use_mfp;
 	bool sta_ht_enabled;
+	bool sta_vht_enabled;
+	bool sta_he_enabled;
 	u16 auth_sid;
 	u8 auth_sid_bssid[ETH_ALEN];
 	struct cfg80211_bss *assoc_bss;
