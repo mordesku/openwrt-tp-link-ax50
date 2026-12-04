@@ -15,7 +15,12 @@ Installing the page does not change the default port role.
 Automated checks cover membership, both uplink interfaces, repeated saves,
 exact restoration of missing and explicitly disabled options, and rejection
 of custom WAN VLAN configuration. Live netifd accepted WAN membership in
-br-lan; physical cable/DHCP/forwarding validation is still pending.
+br-lan. The physical WAN socket then passed 1 Gb/s, DHCP renewal,
+host-verified SSH and Ethernet-bound HTTPS via STA5, with zero RX/TX errors.
+The browser rendered the selector and successfully applied a return from
+manually configured LAN membership to WAN after fixing absent metadata
+deletion. No unsaved changes remained. The default firmware configuration
+is unchanged; the owner's test router currently uses WAN as LAN.
 
 ### Client without NAT
 
@@ -43,7 +48,9 @@ Primary references: [Linux wireless 4-address documentation](https://wireless.do
 lub przywrócić mu rolę WAN. Pozostałe porty LAN nie zmieniają konfiguracji.
 Interfejsy WAN i WAN6 są wyłączane na czas pracy gniazda w LAN, a ich
 poprzednie ustawienia przywracane przy powrocie. Domyślna rola nie zmienia
-się po samym zainstalowaniu strony. Fizyczny test gniazda jeszcze oczekuje.
+się po samym zainstalowaniu strony. Fizyczne gniazdo WAN przeszło test
+piątego LAN: 1 Gb/s, odnowienie DHCP, SSH i HTTPS, bez błędów RX/TX.
+Zapis powrotu do WAN w przeglądarce również przeszedł poprawnie.
 
 Tryb z adresami od routera nadrzędnego to most kliencki. Pełny most WDS/4addr
 wymaga zgodności obu routerów i dalszej pracy w naszym sterowniku. Dostępny
