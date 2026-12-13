@@ -83,14 +83,20 @@ function setup_phy(phy, config, data) {
 	if (config.rxantenna == 'all')
 		config.rxantenna = 0xffffffff;
 
-	if (config.txantenna != data?.txantenna || config.rxantenna != data?.rxantenna)
+	/* Wave600 cannot change TPC with an associated peer. A normal LuCI
+	 * power update must stop its supplicant before the nl80211 request.
+	 */
+	let wave600 = match(fs.readlink(`/sys/class/ieee80211/${phy}/device/driver`) ?? '', /wave600/);
+	if (config.txantenna != data?.txantenna || config.rxantenna != data?.rxantenna ||
+	    (wave600 && config.txpower != data?.txpower))
 		reset_config(phy, config.radio);
 
 	netifd.set_data({
 		phy,
 		radio: config.radio,
 		txantenna: config.txantenna,
-		rxantenna: config.rxantenna
+		rxantenna: config.rxantenna,
+		txpower: config.txpower
 	});
 
 	if (config.txpower)

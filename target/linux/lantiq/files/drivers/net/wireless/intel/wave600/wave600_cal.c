@@ -180,6 +180,9 @@ static int wave600_cal_parse(struct wave600_dev *wdev, const u8 *data, size_t si
 			}
 			cal->hw_type = data[pos + 3];
 			cal->hw_rev = data[pos + 4];
+			/* mtlk_cis_cardid_t: type/revision/production/options/RF,
+			 * followed by the six-byte factory address. */
+			ether_addr_copy(cal->mac_address, data + pos + 3 + 5);
 			dev_info(wdev->dev, "cal: Card ID: hw_type 0x%02x, hw_rev 0x%02x ('%c')\n",
 				 cal->hw_type, cal->hw_rev,
 				 (cal->hw_rev >= 0x20 && cal->hw_rev < 0x7f) ? cal->hw_rev : '.');

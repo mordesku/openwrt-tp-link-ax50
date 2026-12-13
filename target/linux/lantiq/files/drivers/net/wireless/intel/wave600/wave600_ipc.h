@@ -238,7 +238,8 @@ struct wave600_umi_set_wmm_params {
 struct wave600_umi_tx_power_limit {
 	u8 get_set_operation;	/* API_GET_OPERATION=1 / API_SET_OPERATION=0 */
 	u8 power_limit_offset;
-	u8 reserved[2];
+	u8 status;
+	u8 reserved;
 } __packed;
 
 /* UMI_CCA_TH_t (vendor mhi_umi.h:3219, message 0x0468) */
@@ -299,6 +300,8 @@ struct wave600_umi_ts_vap_configure {
 	u8 enable_ba;
 	u8 amsdu_support;
 	__le32 window_size;
+	u8 status;
+	u8 reserved[3];
 } __packed;
 
 /* Vendor UMI_MSDU_IN_AMSDU_CONFIG (0x0466) */

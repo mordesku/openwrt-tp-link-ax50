@@ -9,10 +9,21 @@ let phy_name = shift(ARGV);
 let command = shift(ARGV);
 let phy, phydev;
 
+function wave600_static(ifname)
+{
+	let driver = readlink(`/sys/class/net/${ifname}/device/driver`);
+	return driver && basename(driver) == "wave600_wifi";
+}
+
 function iface_stop(wdev)
 {
 	if (keep_devices[wdev.ifname])
 		return;
+
+	if (wave600_static(wdev.ifname)) {
+		wdev_set_up(wdev.ifname, false);
+		return;
+	}
 
 	wdev_remove(wdev.ifname);
 }
@@ -20,6 +31,30 @@ function iface_stop(wdev)
 function iface_start(wdev)
 {
 	let ifname = wdev.ifname;
+
+	/* Wave600 registers one netdev per radio at probe. Removing it and
+	 * calling wdev_add() fails with -EBUSY/-EEXIST; change its role in place.
+	 */
+	if (wave600_static(ifname)) {
+		let type = wdev.mode == "sta" ? "managed" :
+			   wdev.mode == "ap" ? "__ap" : null;
+		if (!type) {
+			warn(`Wave600 does not support ${wdev.mode} on ${ifname}\n`);
+			exit(1);
+		}
+		wdev_set_up(ifname, false);
+		if (wdev.macaddr && wdev.macaddr != "00:00:00:00:00:00" &&
+		    system(["ip", "link", "set", "dev", ifname, "address", wdev.macaddr])) {
+			warn(`Could not set Wave600 ${ifname} MAC address\n`);
+			exit(1);
+		}
+		if (system(["iw", "dev", ifname, "set", "type", type])) {
+			warn(`Could not set Wave600 ${ifname} to ${type}\n`);
+			exit(1);
+		}
+		wdev_set_up(ifname, true);
+		return;
+	}
 
 	if (readfile(`/sys/class/net/${ifname}/ifindex`)) {
 		wdev_set_up(ifname, false);

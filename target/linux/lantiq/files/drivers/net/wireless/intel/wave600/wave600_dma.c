@@ -40,6 +40,7 @@
 #include "wave600_chi.h"
 #include "wave600_ipc.h"
 #include "wave600_dma.h"
+#include "wave600_cfg80211.h"
 
 #define W600_OWN_POLL_ITERS	1000
 
@@ -532,6 +533,22 @@ static int wave600_dma_mgmt_rx(struct wave600_dma *dma, int budget)
 
 			dma_sync_single_for_cpu(wdev->dev, (dma_addr_t)payload_addr,
 						sync_len, DMA_FROM_DEVICE);
+			if (radio && radio->auth_pending && len >= 2 &&
+			    !ieee80211_is_beacon(((struct ieee80211_hdr *)data)->frame_control) &&
+			    !ieee80211_is_probe_resp(((struct ieee80211_hdr *)data)->frame_control))
+				dev_info_ratelimited(wdev->dev,
+					"STA pending RX: radio=%u vap=%u len=%u info0=%08x head=%*ph\n",
+					radio_idx, (u32)FIELD_GET(W600_TX_VAPID, info0),
+					len, info0, (int)min_t(u32, len, 30), data);
+			if (len >= offsetof(struct ieee80211_mgmt, u.auth.variable) &&
+			    ieee80211_is_auth(((struct ieee80211_mgmt *)data)->frame_control)) {
+				const struct ieee80211_mgmt *auth = (const void *)data;
+
+				dev_info(wdev->dev,
+					 "Raw auth RX: ep=%u radio=%u vap=%u from=%pM to=%pM\n",
+					 ep, radio_idx, (u32)FIELD_GET(W600_TX_VAPID, info0),
+					 auth->sa, auth->da);
+			}
 
 			if (metrics_off + 80 <= WAVE600_DMA_MGMT_BUF_SIZE) {
 				u32 *status0 = (u32 *)phys_to_virt(payload_addr + metrics_off + 48);
@@ -584,7 +601,11 @@ static int wave600_dma_mgmt_rx(struct wave600_dma *dma, int budget)
 						}
 					}
 				}
-			} else if (radio && (radio->scan_in_progress || (radio->ap_started && radio->wdev_net))) {
+			} else if (radio && (radio->scan_in_progress ||
+				      (radio->wdev_net &&
+				       (radio->ap_started ||
+					(radio->wdev_net->iftype == NL80211_IFTYPE_STATION &&
+					 radio->vap_added && radio->radio_enabled))))) {
 				int sig = (measured_rssi != 0) ? measured_rssi :
 					  (radio->sta_signal ? radio->sta_signal : 0);
 
@@ -607,7 +628,10 @@ static int wave600_dma_mgmt_rx(struct wave600_dma *dma, int budget)
 					}
 				}
 
-				if (radio->ap_started && radio->wdev_net) {
+				if (radio->wdev_net &&
+				    (radio->ap_started ||
+				     (radio->wdev_net->iftype == NL80211_IFTYPE_STATION &&
+				      radio->vap_added && radio->radio_enabled))) {
 					if (len >= 24 && !is_multicast_ether_addr(data + 10)) {
 						struct wave600_station *sta = wave600_find_sta(radio, data + 10);
 						if (sta) {
@@ -653,8 +677,29 @@ static int wave600_dma_mgmt_rx(struct wave600_dma *dma, int budget)
 						}
 					}
 
+					if (len >= offsetof(struct ieee80211_mgmt, u.auth.variable) &&
+					    ieee80211_is_auth(((struct ieee80211_mgmt *)data)->frame_control)) {
+						const struct ieee80211_mgmt *auth = (const void *)data;
+
+						dev_info(wdev->dev,
+							 "Radio %u auth RX: from=%pM to=%pM algorithm=%u transaction=%u status=%u\n",
+							 radio_idx, auth->sa, auth->da,
+							 le16_to_cpu(auth->u.auth.auth_alg),
+							 le16_to_cpu(auth->u.auth.auth_transaction),
+							 le16_to_cpu(auth->u.auth.status_code));
+					}
 					cfg80211_rx_mgmt(radio->wdev_net, freq, sig,
 							 data, len, 0);
+					if (radio->wdev_net->iftype == NL80211_IFTYPE_STATION &&
+					    len >= sizeof(struct ieee80211_hdr_3addr) &&
+					    radio->ndev &&
+					    ether_addr_equal(data + 4, radio->ndev->dev_addr)) {
+						__le16 fc = ((struct ieee80211_hdr *)data)->frame_control;
+
+						if (ieee80211_is_auth(fc) || ieee80211_is_assoc_resp(fc) || ieee80211_is_deauth(fc) ||
+						    ieee80211_is_disassoc(fc))
+							wave600_cfg80211_queue_mlme(radio, data, len);
+					}
 				}
 			}
 
@@ -686,6 +731,14 @@ static int wave600_dma_mgmt_tx_clean(struct wave600_dma *dma, int budget)
 		hds = budget;
 
 	while (processed < hds) {
+		struct wave600_host_dsc *done = &r->descs[r->read_ptr];
+		u32 info = le32_to_cpu(done->info0);
+
+		if (FIELD_GET(GENMASK(29, 26), info) == (IEEE80211_STYPE_AUTH >> 4))
+			dev_info(dma->wdev->dev,
+				 "Auth TX completion: info0=%08x info1=%08x info3=%08x bd=%08x\n",
+				 info, le32_to_cpu(done->info1), le32_to_cpu(done->info3),
+				 le32_to_cpu(done->bd_index));
 		r->read_ptr = (r->read_ptr + 1) % r->size;
 		processed++;
 	}
@@ -709,7 +762,9 @@ int wave600_dma_mgmt_tx(struct wave600_radio *radio, const u8 *buf, size_t len)
 	bool mcf;
 
 	if (!dma->data_path_ready || !dma->mgmt_tx_pool ||
-	    (!radio->ap_started && !radio->scan_in_progress))
+	    (!radio->ap_started && !radio->scan_in_progress &&
+	     !(radio->wdev_net && radio->wdev_net->iftype == NL80211_IFTYPE_STATION &&
+	       radio->vap_added && radio->radio_enabled)))
 		return -ENETDOWN;
 
 	if (len > WAVE600_DMA_MGMT_BUF_SIZE)
@@ -731,6 +786,10 @@ int wave600_dma_mgmt_tx(struct wave600_radio *radio, const u8 *buf, size_t len)
 		info0_val |= W600_TX_MCF;
 	} else if (len >= 10) {
 		int sid = wave600_radio_find_sid(radio, buf + 4);
+		/* Vendor mtlk_core_get_sid_by_addr only uses the station DB.
+		 * REQUEST_SID reserves an ID, but before STA_ADD authentication
+		 * and association management frames still carry UNKNOWN_SID.
+		 */
 		if (sid >= 0)
 			info0_val |= FIELD_PREP(W600_TX_STAID, (u16)sid);
 		else
@@ -758,6 +817,11 @@ int wave600_dma_mgmt_tx(struct wave600_radio *radio, const u8 *buf, size_t len)
 	hd.bd_index = cpu_to_le32(FIELD_PREP(W600_TX_BD_INDEX, slot_idx));
 
 	wave600_dma_ring_push(dma, r, &hd);
+	if (subtype == (IEEE80211_STYPE_AUTH >> 4))
+		dev_info(wdev->dev, "Radio %u auth TX submitted: sid=%u len=%zu slot=%u\n",
+			 radio->radio_idx, (u32)FIELD_GET(W600_TX_STAID, info0_val), len, slot_idx);
+	if (subtype == (IEEE80211_STYPE_AUTH >> 4) && len == 30)
+		dev_info(wdev->dev, "Open auth frame: %*ph\n", (int)len, buf);
 	spin_unlock_irqrestore(&dma->tx_lock, flags);
 	return 0;
 }
@@ -775,7 +839,9 @@ int wave600_dma_mgmt_tx_eapol(struct wave600_radio *radio, const u8 *buf, size_t
 	const struct ethhdr *eth = (const struct ethhdr *)buf;
 
 	if (!dma->data_path_ready || !dma->mgmt_tx_pool ||
-	    (!radio->ap_started && !radio->scan_in_progress))
+	    (!radio->ap_started && !radio->scan_in_progress &&
+	     !(radio->wdev_net && radio->wdev_net->iftype == NL80211_IFTYPE_STATION &&
+	       radio->vap_added && radio->radio_enabled)))
 		return -ENETDOWN;
 
 	if (len > WAVE600_DMA_MGMT_BUF_SIZE)
@@ -990,12 +1056,15 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	u32 bd;
 	unsigned long flags;
 	u32 info0;
+	bool sta_mode;
 
 	if (!radio)
 		goto drop;
 
 	wdev = radio->wdev;
 	dma = &wdev->dma;
+	sta_mode = ndev->ieee80211_ptr &&
+		ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_STATION;
 
 	if (!dma->data_path_ready) {
 		dma->tx_dropped++;
@@ -1037,8 +1106,8 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		return NETDEV_TX_OK;
 	}
 
-	if (!is_multicast_ether_addr(skb->data)) {
-		int sid = wave600_radio_find_sid(radio, skb->data);
+	if (sta_mode || !is_multicast_ether_addr(skb->data)) {
+		int sid = wave600_radio_find_tx_sid(radio, skb->data);
 
 		if (sid < 0) {
 			/*
@@ -1058,8 +1127,8 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		u32 skb_len = skb->len;
 		int ret;
 
-		if (!is_multicast_ether_addr(skb->data)) {
-			int sid = wave600_radio_find_sid(radio, skb->data);
+		if (sta_mode || !is_multicast_ether_addr(skb->data)) {
+			int sid = wave600_radio_find_tx_sid(radio, skb->data);
 			struct wave600_station *sta = wave600_find_sta(radio, skb->data);
 
 			if (sid >= 0)
@@ -1097,10 +1166,10 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	 */
 	info0 = FIELD_PREP(W600_TX_VAPID, radio->vap_id) |
 		FIELD_PREP(W600_TX_FRAMETYPE, W600_FRAME_TYPE_ETHERNET);
-	if (is_multicast_ether_addr(skb->data)) {
+	if (!sta_mode && is_multicast_ether_addr(skb->data)) {
 		info0 |= W600_TX_MCF;
 	} else {
-		int sid = wave600_radio_find_sid(radio, skb->data);
+		int sid = wave600_radio_find_tx_sid(radio, skb->data);
 
 		if (sid >= 0)
 			info0 |= FIELD_PREP(W600_TX_STAID, (u16)sid);
@@ -1278,6 +1347,7 @@ static int wave600_netdev_open(struct net_device *ndev)
 static int wave600_netdev_stop(struct net_device *ndev)
 {
 	netif_stop_queue(ndev);
+	wave600_cfg80211_stop_sta(wave600_ndev_to_radio(ndev));
 	return 0;
 }
 
@@ -1732,7 +1802,10 @@ static int wave600_dcdp_get_subif(struct net_device *ndev, const u8 *mac,
 	if (!radio || !mac || !subif_id)
 		return -EINVAL;
 
-	sid = wave600_radio_find_sid(radio, mac);
+	/* Routed STA traffic may target a gateway behind the associated AP.
+	 * Use the same peer selection as the ordinary transmit path.
+	 */
+	sid = wave600_radio_find_tx_sid(radio, mac);
 	if (sid < 0)
 		return -ENOENT;
 

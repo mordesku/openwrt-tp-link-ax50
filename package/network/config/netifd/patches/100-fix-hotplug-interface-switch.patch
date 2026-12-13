@@ -1,0 +1,14 @@
+--- a/interface.c
++++ b/interface.c
+@@ -1095,8 +1095,10 @@ interface_add_link(struct interface *iface, struct device *dev,
+ 		return 0;
+ 	}
+ 
+-	if (iface->main_dev.hotplug)
++	if (iface->main_dev.hotplug) {
+ 		interface_set_main_dev(iface, NULL);
++		mdev = NULL;
++	}
+ 
+ 	if (mdev) {
+ 		if (mdev->hotplug_ops)

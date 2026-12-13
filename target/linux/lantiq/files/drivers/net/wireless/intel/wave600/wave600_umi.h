@@ -9,10 +9,13 @@
 #include <linux/types.h>
 
 struct cfg80211_ap_settings;
+struct cfg80211_bss;
 struct cfg80211_beacon_data;
 struct cfg80211_chan_def;
 struct wave600_dev;
 struct wave600_radio;
+int wave600_send_set_sta_bss(struct wave600_radio *radio, struct cfg80211_bss *bss);
+int wave600_send_sta_beacon_interval(struct wave600_radio *radio, u16 interval);
 
 #define W600_BEACON_INT		100
 #define W600_DTIM		1
@@ -86,7 +89,10 @@ int wave600_send_set_chan(struct wave600_radio *radio, u8 chan, u8 width,
 int wave600_send_set_bss(struct wave600_radio *radio,
 			 struct cfg80211_ap_settings *settings,
 			 bool is_5g);
-int wave600_send_add_vap(struct wave600_radio *radio, bool is_5g);
+/* Firmware operationMode in UM_MAN_ADD_VAP_REQ (vendor mhi_umi.h). */
+#define WAVE600_VAP_MODE_AP   0
+#define WAVE600_VAP_MODE_VSTA 3
+int wave600_send_add_vap(struct wave600_radio *radio, bool is_5g, u8 mode);
 int wave600_send_vap_db_add(struct wave600_radio *radio);
 int wave600_send_vap_db_del(struct wave600_radio *radio);
 int wave600_send_mib_pre_activate(struct wave600_radio *radio, bool is_5g,

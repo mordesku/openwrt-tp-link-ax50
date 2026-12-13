@@ -28,6 +28,8 @@ struct wave600_umi_add_vap {
 	u8 tx_mcs_bitmask[10];
 	u8 vht_mcs_nss[8];
 	u8 he_mcs_nss[8];
+	u8 status;
+	u8 reserved[3];
 } __packed;
 
 struct wave600_umi_set_chan {
@@ -633,7 +635,7 @@ int wave600_send_cca_threshold(struct wave600_radio *radio)
 				    WAVE600_UM_MAN_CCA_TH_REQ,
 				    WAVE600_MC_MAN_CCA_TH_CFM,
 				    &p, sizeof(p), NULL, 0, 5000,
-				    radio->vap_id);
+				    0); /* Radio-wide request: master mailbox. */
 	if (ret) {
 		dev_warn(wdev->dev, "Radio %u CCA_TH (0x0468) failed: %d\n",
 			 radio->radio_idx, ret);
@@ -663,7 +665,7 @@ int wave600_send_bf_mode(struct wave600_radio *radio, u8 bf_mode)
 				    WAVE600_UM_MAN_BF_MODE_CONFIG_REQ,
 				    WAVE600_MC_MAN_BF_MODE_CONFIG_CFM,
 				    &p, sizeof(p), NULL, 0, 5000,
-				    radio->vap_id);
+				    0); /* Radio-wide request: master mailbox. */
 	if (ret) {
 		dev_warn(wdev->dev, "Radio %u BF_MODE (0x046C) mode=%u failed: %d\n",
 			 radio->radio_idx, bf_mode, ret);
@@ -689,7 +691,7 @@ int wave600_send_he_mu_operation(struct wave600_radio *radio, u8 enable_he_mu)
 				    WAVE600_UM_MAN_HE_MU_OPERATION_CONFIG_REQ,
 				    WAVE600_MC_MAN_HE_MU_OPERATION_CONFIG_CFM,
 				    &p, sizeof(p), NULL, 0, 5000,
-				    radio->vap_id);
+				    0); /* Radio-wide request: master mailbox. */
 	if (ret) {
 		dev_warn(wdev->dev, "Radio %u HE_MU_OPERATION (0x047A) enable=%u failed: %d\n",
 			 radio->radio_idx, enable_he_mu, ret);
@@ -719,7 +721,7 @@ int wave600_send_txop_mode(struct wave600_radio *radio, u32 sid, u8 mode)
 				    WAVE600_UM_MAN_SET_TXOP_CONFIG_REQ,
 				    WAVE600_MC_MAN_SET_TXOP_CONFIG_CFM,
 				    &p, sizeof(p), NULL, 0, 5000,
-				    radio->vap_id);
+				    0); /* Radio-wide request: master mailbox. */
 	if (ret) {
 		dev_warn(wdev->dev, "Radio %u TXOP (0x0475) sid=%u mode=%u failed: %d\n",
 			 radio->radio_idx, sid, mode, ret);
@@ -741,7 +743,7 @@ int wave600_send_ts_vap_configure(struct wave600_radio *radio,
 				  u32 window_size)
 {
 	struct wave600_dev *wdev = radio->wdev;
-	struct wave600_umi_ts_vap_configure p;
+	struct wave600_umi_ts_vap_configure p, cfm;
 	int ret;
 
 	memset(&p, 0, sizeof(p));
@@ -754,12 +756,18 @@ int wave600_send_ts_vap_configure(struct wave600_radio *radio,
 	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
 				    WAVE600_UM_MAN_TS_VAP_CONFIGURE_REQ,
 				    WAVE600_MC_MAN_TS_VAP_CONFIGURE_CFM,
-				    &p, sizeof(p), NULL, 0, 5000,
+				    &p, sizeof(p), &cfm, sizeof(cfm), 5000,
 				    radio->vap_id);
 	if (ret) {
 		dev_warn(wdev->dev, "Radio %u TS_VAP_CONFIGURE (0x0465) failed: %d\n",
 			 radio->radio_idx, ret);
 		return ret;
+	}
+
+	if (cfm.status) {
+		dev_warn(wdev->dev, "Radio %u TS_VAP_CONFIGURE rejected: %u\n",
+			 radio->radio_idx, cfm.status);
+		return -EIO;
 	}
 
 	dev_info(wdev->dev, "Radio %u TS_VAP_CONFIGURE (0x0465): BA=%u AMSDU=%u win=%u\n",
@@ -776,9 +784,13 @@ int wave600_send_power_limit_offset_radio(struct wave600_radio *radio,
 					  u8 offset_dbm)
 {
 	struct wave600_dev *wdev = radio->wdev;
-	struct wave600_umi_tx_power_limit p;
+	struct wave600_umi_tx_power_limit p, cfm;
 	int ret;
 
+	if (offset_dbm != 0 && offset_dbm != 3 && offset_dbm != 6 && offset_dbm != 9)
+		return -EINVAL;
+	if (radio->num_stations)
+		return -EBUSY;
 	memset(&p, 0, sizeof(p));
 	p.get_set_operation = W600_API_SET_OPERATION;
 	p.power_limit_offset = offset_dbm;
@@ -786,13 +798,26 @@ int wave600_send_power_limit_offset_radio(struct wave600_radio *radio,
 	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
 				    WAVE600_UM_MAN_SET_POWER_LIMIT_REQ,
 				    WAVE600_MC_MAN_SET_POWER_LIMIT_CFM,
-				    &p, sizeof(p), NULL, 0, 5000,
+				    &p, sizeof(p), &cfm, sizeof(cfm), 5000,
 				    radio->vap_id);
 	if (ret) {
 		dev_warn(wdev->dev, "Radio %u SET_POWER_LIMIT (0x045F) offset=%u dBm failed: %d\n",
 			 radio->radio_idx, offset_dbm, ret);
 		return ret;
 	}
+
+	/* Confirm the firmware state, not just receipt of a SET message. */
+	memset(&p, 0, sizeof(p));
+	p.get_set_operation = W600_API_GET_OPERATION;
+	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
+				    WAVE600_UM_MAN_SET_POWER_LIMIT_REQ,
+				    WAVE600_MC_MAN_SET_POWER_LIMIT_CFM,
+				    &p, sizeof(p), &cfm, sizeof(cfm), 5000,
+				    radio->vap_id);
+	if (ret)
+		return ret;
+	if (cfm.status || cfm.power_limit_offset != offset_dbm)
+		return -EIO;
 
 	dev_info(wdev->dev, "Radio %u SET_POWER_LIMIT (0x045F): offset=%u dBm\n",
 		 radio->radio_idx, offset_dbm);
@@ -869,7 +894,7 @@ int wave600_send_set_chan(struct wave600_radio *radio, u8 chan, u8 width,
 				    WAVE600_UM_SET_CHAN_REQ,
 				    WAVE600_MC_SET_CHAN_CFM,
 				    &p, sizeof(p), &cfm, sizeof(cfm), 5000,
-				    radio->vap_id);
+				    0); /* Radio channel changes use the master mailbox. */
 	if (ret)
 		return ret;
 
@@ -974,22 +999,133 @@ int wave600_send_set_bss(struct wave600_radio *radio,
 				     radio->vap_id);
 }
 
+/* Legacy STA BSS configuration before authentication. */
+int wave600_send_sta_beacon_interval(struct wave600_radio *radio, u16 interval)
+{
+	struct {
+		__le32 interval;
+		__le32 vap_id;
+	} __packed p = {
+		.interval = cpu_to_le32(interval),
+		.vap_id = cpu_to_le32(radio->vap_id),
+	};
+
+	return wave600_ipc_cmd_radio(radio->wdev, radio->radio_idx,
+		WAVE600_UM_MAN_SET_BEACON_INTERVAL_REQ,
+		WAVE600_MC_MAN_SET_BEACON_INTERVAL_CFM,
+		&p, sizeof(p), NULL, 0, 5000, radio->vap_id);
+}
+
+int wave600_send_set_sta_bss(struct wave600_radio *radio, struct cfg80211_bss *bss)
+{
+	struct wave600_umi_set_bss p = {};
+	const struct cfg80211_bss_ies *ies;
+	const struct element *elem;
+	int i;
+
+	p.vap_id = radio->vap_id;
+	p.beacon_interval = cpu_to_le16(bss->beacon_interval);
+	/* STA activation sets DTIM to zero, unlike start_ap. */
+	p.slot_time = !!(bss->capability & WLAN_CAPABILITY_SHORT_SLOT_TIME);
+	p.use_short_preamble = !!(bss->capability & WLAN_CAPABILITY_SHORT_PREAMBLE);
+	memset(p.vht_mcs_nss, 0xff, sizeof(p.vht_mcs_nss));
+	memset(p.he_mcs_nss, 0xff, sizeof(p.he_mcs_nss));
+	p.he_bss_color = 1;
+	rcu_read_lock();
+	ies = rcu_dereference(bss->ies);
+	if (ies) {
+		const u8 *ht_ie = cfg80211_find_ie(WLAN_EID_HT_CAPABILITY, ies->data, ies->len);
+
+		if (ht_ie && ht_ie[1] >= sizeof(struct ieee80211_ht_cap)) {
+			const struct ieee80211_ht_cap *ht = (const void *)(ht_ie + 2);
+
+			/* Both the VAP and its AP peer need HT enabled. Otherwise
+			 * association works but received HT data is discarded. */
+			p.flags |= W600_VAP_FLAG_HT;
+			p.tx_mcs_bitmask[0] = ht->mcs.rx_mask[0];
+			p.tx_mcs_bitmask[1] = ht->mcs.rx_mask[1];
+		}
+		if (bss->channel->band == NL80211_BAND_5GHZ &&
+		    cfg80211_find_ie(WLAN_EID_VHT_CAPABILITY, ies->data, ies->len)) {
+			const struct ieee80211_sta_vht_cap *vht =
+				&radio->wiphy->bands[NL80211_BAND_5GHZ]->vht_cap;
+
+			p.flags |= W600_VAP_FLAG_VHT;
+			memcpy(p.vht_mcs_nss, &vht->vht_mcs, sizeof(p.vht_mcs_nss));
+		}
+		{
+			const u8 *he_ie = cfg80211_find_ext_ie(WLAN_EID_EXT_HE_CAPABILITY, ies->data, ies->len);
+			const u8 *op_ie = cfg80211_find_ext_ie(WLAN_EID_EXT_HE_OPERATION, ies->data, ies->len);
+			const struct ieee80211_sta_he_cap *he = ieee80211_get_he_iftype_cap(
+				radio->wiphy->bands[bss->channel->band], NL80211_IFTYPE_STATION);
+
+			if (he && he_ie && he_ie[1] > 1 &&
+			    ieee80211_he_capa_size_ok(he_ie + 3, he_ie[1] - 1)) {
+				p.flags |= W600_VAP_FLAG_HE;
+				memcpy(p.he_mcs_nss, &he->he_mcs_nss_supp.rx_mcs_80, 2);
+				memcpy(p.he_mcs_nss + 2, &he->he_mcs_nss_supp.tx_mcs_80, 2);
+				if (op_ie && op_ie[1] >= 1 + sizeof(struct ieee80211_he_operation)) {
+					const struct ieee80211_he_operation *op = (const void *)(op_ie + 3);
+
+					p.he_bss_color = (le32_to_cpu(op->he_oper_params) &
+						IEEE80211_HE_OPERATION_BSS_COLOR_MASK) >>
+						IEEE80211_HE_OPERATION_BSS_COLOR_OFFSET;
+				}
+			}
+		}
+		for_each_element(elem, ies->data, ies->len) {
+			if (elem->id != WLAN_EID_SUPP_RATES && elem->id != WLAN_EID_EXT_SUPP_RATES)
+				continue;
+			for (i = 0; i < elem->datalen && p.rates_len < sizeof(p.rates); i++)
+				if (elem->data[i] & 0x80)
+					p.rates[p.rates_len++] = elem->data[i] & 0x7f;
+		}
+	}
+	rcu_read_unlock();
+	if (!p.rates_len)
+		return -EINVAL;
+	/* context_core is only the serializer in vendor mtlk_core_set_bss;
+	 * its mailbox is taken from the target core, i.e. the client VAP.
+	 */
+	return wave600_ipc_cmd_radio(radio->wdev, radio->radio_idx,
+		WAVE600_UM_BSS_SET_BSS_REQ, WAVE600_MC_BSS_SET_BSS_CFM,
+		&p, sizeof(p), NULL, 0, 5000, radio->vap_id);
+}
+
 /* Initial basic rates for ADD_VAP (vendor core_pdb_def.h / core.c:2329-2348:
  * pure OFDM 6, 12, 24 Mbps in 500 kbps units: 12, 24, 48) */
 static const u8 wave600_add_vap_rates_2g[] = { 12, 24, 48 };
 static const u8 wave600_add_vap_rates_5g[] = { 12, 24, 48 };
 
-int wave600_send_add_vap(struct wave600_radio *radio, bool is_5g)
+/* A non-beaconing master context must not claim the client's RX address. */
+static void wave600_vap_mac(struct wave600_radio *radio, u8 *addr)
+{
+	ether_addr_copy(addr, radio->ndev->dev_addr);
+	if (!radio->vap_id && radio->wdev_net &&
+	    radio->wdev_net->iftype == NL80211_IFTYPE_STATION) {
+		addr[0] |= 0x02;
+		addr[ETH_ALEN - 1] ^= 0x80;
+	}
+}
+
+int wave600_send_add_vap(struct wave600_radio *radio, bool is_5g, u8 mode)
 {
 	struct wave600_dev *wdev = radio->wdev;
 	struct wave600_umi_add_vap p;
+	struct wave600_umi_add_vap cfm;
+	int ret;
 	const u8 *rates = is_5g ? wave600_add_vap_rates_5g : wave600_add_vap_rates_2g;
 	u8 rates_len = is_5g ? sizeof(wave600_add_vap_rates_5g) : sizeof(wave600_add_vap_rates_2g);
 
 	memset(&p, 0, sizeof(p));
-	memcpy(p.bssid, radio->ndev->dev_addr, ETH_ALEN);
+	/* Firmware revisions preceding the Status extension leave this byte
+	 * unchanged; a newer ABI writes the actual result here. */
+	p.status = 0xff;
+	wave600_vap_mac(radio, p.bssid);
 	p.vap_id = radio->vap_id;
-	p.operation_mode = 0;	/* OPERATION_MODE_NORMAL */
+	if (mode != WAVE600_VAP_MODE_AP && mode != WAVE600_VAP_MODE_VSTA)
+		return -EINVAL;
+	p.operation_mode = mode;
 	memcpy(p.rates, rates, rates_len);
 	p.rates_len = rates_len;
 
@@ -1011,11 +1147,18 @@ int wave600_send_add_vap(struct wave600_radio *radio, bool is_5g)
 	p.he_mcs_nss[1] = 0xff;
 	memset(&p.he_mcs_nss[2], 0xff, 6);
 
-	return wave600_ipc_cmd_radio(wdev, radio->radio_idx,
+	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
 				     WAVE600_UM_MAN_ADD_VAP_REQ,
 				     WAVE600_MC_MAN_ADD_VAP_CFM,
-				     &p, sizeof(p), NULL, 0, 5000,
+				     &p, sizeof(p), &cfm, sizeof(cfm), 5000,
 				     radio->vap_id);
+	if (ret)
+		return ret;
+	dev_info(wdev->dev, "Radio %u ADD_VAP %u mode %u CFM status=0x%02x mac=%pM\n",
+		 radio->radio_idx, radio->vap_id, mode, cfm.status, cfm.bssid);
+	if (cfm.status != 0xff && cfm.status != W600_UMI_OK)
+		return -EIO;
+	return 0;
 }
 
 /* Vendor mtlk_mbss_send_vap_db_add (core.c): register the VAP index in the
@@ -1162,8 +1305,11 @@ int wave600_send_mib_spectrum_mode(struct wave600_radio *radio, u8 width)
  * interface MAC before VAP activation. */
 int wave600_send_mib_ieee_addr(struct wave600_radio *radio)
 {
+	u8 addr[ETH_ALEN];
+
+	wave600_vap_mac(radio, addr);
 	return wave600_send_mib(radio, W600_MIB_IEEE_ADDRESS,
-				radio->ndev->dev_addr, ETH_ALEN);
+				addr, ETH_ALEN);
 }
 
 /*
@@ -1193,13 +1339,13 @@ void wave600_diag_mib_readback(struct wave600_radio *radio, u16 object_id,
 				    &p, sizeof(p), &cfm, sizeof(cfm), 5000,
 				    radio->vap_id);
 	if (ret) {
-		dev_dbg(wdev->dev,
+		dev_info(wdev->dev,
 			"Radio %u: GET_MIB 0x%04x (%s): request failed: %d\n",
 			radio->radio_idx, object_id, what, ret);
 		return;
 	}
 
-	dev_dbg(wdev->dev,
+	dev_info(wdev->dev,
 		"Radio %u: GET_MIB 0x%04x (%s): status=0x%04x value=%*ph (written: %*ph)\n",
 		radio->radio_idx, object_id, what, le16_to_cpu(cfm.status),
 		(int)min_t(size_t, written_len, 16), cfm.value,
@@ -1222,7 +1368,7 @@ int wave600_send_enable_radio(struct wave600_radio *radio, u32 on)
 				     WAVE600_UM_MAN_ENABLE_RADIO_REQ,
 				     WAVE600_MC_MAN_ENABLE_RADIO_CFM,
 				     &p, sizeof(p), NULL, 0, 5000,
-				     radio->vap_id);
+				     0); /* Radio-wide request: master mailbox. */
 }
 
 /* Vendor _mtlk_reload_tpc_g5_g6 (mtlk_eeprom.c): for every antenna with
@@ -1312,7 +1458,7 @@ int wave600_send_tpc_ant_params(struct wave600_radio *radio, u8 chan, bool is_5g
 						    WAVE600_UM_MAN_SET_TPC_ANT_PARAMS_REQ,
 						    WAVE600_MC_MAN_SET_TPC_ANT_PARAMS_CFM,
 						    &p, sizeof(p), NULL, 0, 5000,
-						    radio->vap_id);
+						    0); /* Radio-wide request: master mailbox. */
 			if (ret) {
 				dev_warn(wdev->dev, "Radio %u SET_TPC_ANT_PARAMS (ant %d) failed: %d\n",
 					 radio->radio_idx, a, ret);
@@ -1330,10 +1476,11 @@ int wave600_send_tpc_config(struct wave600_radio *radio, u8 chan, bool is_5g)
 {
 	struct wave600_dev *wdev = radio->wdev;
 	struct wave600_umi_tpc_config p;
+	struct ieee80211_channel *channel;
 	u16 pw[13] = { 0 };
 	u16 target_pw;
 	u8 regd = wdev->regd_code ? wdev->regd_code : WAVE600_REGD_CODE_ETSI;
-	int ret, i;
+	int ret, i, ceiling;
 
 	memset(&p, 0, sizeof(p));
 	p.cal_type = W600_TPC_CAL_TYPE_LOGARITHMIC; /* 1 */
@@ -1368,9 +1515,19 @@ int wave600_send_tpc_config(struct wave600_radio *radio, u8 chan, bool is_5g)
 			pw[0] = 0;
 	}
 
-	/* If a specific tx power was requested by the user, clamp target limits */
-	if (radio->tx_power_dbm > 0) {
-		target_pw = (u16)(radio->tx_power_dbm * 8);
+	/* STA limits are applied before association. Never send live POWER_LIMIT
+	 * while a peer exists: this firmware asserts even for legal offsets.
+	 */
+	{
+		ceiling = is_5g ? 26 : 20;
+		channel = ieee80211_get_channel(radio->wiphy,
+			ieee80211_channel_to_frequency(chan,
+				is_5g ? NL80211_BAND_5GHZ : NL80211_BAND_2GHZ));
+		if (channel && channel->max_power > 0)
+			ceiling = min(ceiling, channel->max_power);
+		if (radio->tx_power_dbm > 0)
+			ceiling = min(ceiling, radio->tx_power_dbm);
+		target_pw = ceiling * 8;
 		for (i = 1; i < 13; i++) {
 			if (pw[i] == 0 || pw[i] > target_pw)
 				pw[i] = target_pw;
@@ -1390,16 +1547,17 @@ int wave600_send_tpc_config(struct wave600_radio *radio, u8 chan, bool is_5g)
 				    WAVE600_UM_MAN_SET_TPC_CONFIG_REQ,
 				    WAVE600_MC_MAN_SET_TPC_CONFIG_CFM,
 				    &p, sizeof(p), NULL, 0, 5000,
-				    radio->vap_id);
+				    0); /* Radio-wide request: master mailbox. */
 	if (ret) {
 		dev_err(wdev->dev, "Radio %u SET_TPC_CONFIG failed: %d\n", radio->radio_idx, ret);
 		return ret;
 	}
 
+	radio->tx_power_channel = chan;
 	dev_info(wdev->dev, "Radio %u TPC configured v3-regd-%s (code 0x%02x, loop closed): 11b=%u, OFDM 20/40/80/160=[%u %u %u %u] (1/8 dBm, tx_pwr=%d dBm)\n",
 		 radio->radio_idx, wdev->country[0] ? wdev->country : "PL", regd,
 		 pw[0], pw[1], pw[2], pw[3], pw[4],
-		 radio->tx_power_dbm ? radio->tx_power_dbm : (is_5g ? 23 : 20));
+		 min(ceiling, (int)pw[1] / 8));
 	return 0;
 }
 
