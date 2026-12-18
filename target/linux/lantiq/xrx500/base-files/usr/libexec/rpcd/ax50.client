@@ -1,0 +1,20 @@
+#!/bin/sh
+. /usr/share/libubox/jshn.sh
+case "$1" in
+list)
+	echo '{"status":{},"set":{"mode":"str"},"confirm":{}}'
+	;;
+call)
+	case "$2" in
+	status) exec /usr/libexec/ax50-client-mode status;;
+	confirm) exec /usr/libexec/ax50-client-mode confirm;;
+	set)
+		read -r request
+		json_load "$request" || exit 1
+		json_get_var mode mode
+		case "$mode" in relay|routed) exec /usr/libexec/ax50-client-mode "$mode";; esac
+		exit 1
+		;;
+	esac
+	;;
+esac

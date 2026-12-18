@@ -1,0 +1,147 @@
+#!/bin/sh
+# Reversible IPv4 relay profile for the AX50's normal lan/wwan layout.
+set -e
+. /usr/share/libubox/jshn.sh
+pending=/tmp/ax50-client-mode.pending
+mode=$(uci -q get nexelia.client.mode || echo routed)
+fail() { json_init; json_add_string error "$1"; json_dump; exit 1; }
+status() {
+	json_init
+	json_add_string mode "$mode"
+	json_add_boolean pending "$([ -f "$pending" ] && echo 1 || echo 0)"
+	json_add_string upstream_ip "$(ubus call network.interface.wwan status 2>/dev/null | jsonfilter -e '@["ipv4-address"][0].address' || true)"
+	json_dump
+}
+zone() {
+	local path
+	for path in $(uci show firewall | sed -n 's/^\(firewall\.[^=]*\)=zone$/\1/p'); do
+		[ "$(uci -q get "$path.name")" = "$1" ] || continue
+		echo "$path"; return 0
+	done
+	return 1
+}
+save() {
+	local value
+	value=$(uci -q get "$1") || value=__unset__
+	uci set "nexelia.client.$2=$value"
+}
+restore() {
+	local value
+	value=$(uci -q get "nexelia.client.$2" || echo __unset__)
+	if [ "$value" = __unset__ ]; then uci -q delete "$1" || true
+	else uci set "$1=$value"; fi
+}
+action=${1:-status}
+[ "$action" != status ] || { status; exit 0; }
+[ "$(cat /tmp/sysinfo/board_name)" = 'tplink,archer-ax50-v1' ] || fail 'Unsupported board'
+mkdir /var/lock/ax50-client-mode 2>/dev/null || fail 'Another client mode change is running'
+trap 'rmdir /var/lock/ax50-client-mode' EXIT
+case "$action" in
+confirm)
+	[ "$mode" = relay ] || fail 'Relay mode is not active'
+	uci set nexelia.client.confirmed=1; uci commit nexelia
+	rm -f "$pending"
+	status
+	;;
+routed)
+	[ "$(uci -q get nexelia.client.saved || echo 0)" = 1 ] || { status; exit 0; }
+	lan=$(zone lan) || fail 'LAN firewall zone is missing'
+	wan=$(zone wan) || fail 'WAN firewall zone is missing'
+	/etc/init.d/ax50-relay stop
+	for key in ignore ra dhcpv6 ndp; do restore "dhcp.lan.$key" "dhcp_$key"; done
+	for key in flow_offloading flow_offloading_hw; do restore "firewall.@defaults[0].$key" "$key"; done
+	for net in wwan wwan6; do
+		uci -q del_list "$lan.network=$net" || true
+		if [ "$(uci -q get "nexelia.client.was_$net" || echo 0)" = 1 ]; then
+			uci -q del_list "$wan.network=$net" || true
+			uci add_list "$wan.network=$net"
+		fi
+	done
+	uci set nexelia.client.mode=routed; uci set nexelia.client.saved=0
+	uci commit dhcp; uci commit firewall; uci commit nexelia
+	rm -f "$pending"
+	/etc/init.d/dnsmasq restart
+	/etc/init.d/odhcpd restart
+	/etc/init.d/firewall reload
+	mode=routed; status
+	;;
+relay)
+	[ "$mode" != relay ] || { status; exit 0; }
+	[ -f /usr/share/relayd/self-echo-filter ] || fail 'Install the relayd self-echo fix first'
+	[ -z "$(uci changes dhcp)$(uci changes firewall)$(uci changes nexelia 2>/dev/null || true)" ] || fail 'Apply or revert pending configuration changes first'
+	[ -z "$(pidof relayd || true)" ] || fail 'Another relayd instance is already running'
+	lan=$(zone lan) || fail 'A standard LAN firewall zone is required'
+	wan=$(zone wan) || fail 'A standard WAN firewall zone is required'
+	case " $(uci -q get "$wan.network") " in *' wwan '*) ;; *) fail 'wwan must be in the WAN zone before switching';; esac
+	case " $(uci -q get "$lan.network") " in *' wwan '*|*' wwan6 '*) fail 'Custom wireless zone membership requires manual setup';; esac
+	state=$(ubus call network.interface.wwan status)
+	[ "$(printf '%s' "$state" | jsonfilter -e '@.up')" = true ] || fail 'Connect the Wi-Fi client first'
+	device=$(printf '%s' "$state" | jsonfilter -e '@.l3_device')
+	case "$device" in wlan0|wlan1) ;; *) fail 'Unsupported Wi-Fi client device';; esac
+	[ -n "$(printf '%s' "$state" | jsonfilter -e '@["ipv4-address"][0].address')" ] || fail 'The upstream must supply IPv4'
+	[ "$(uci -q get network.lan.device)" = br-lan ] || fail 'A br-lan management bridge is required'
+	uci -q get dhcp.lan >/dev/null || fail 'The LAN DHCP configuration is missing'
+	up_ip=$(printf '%s' "$state" | jsonfilter -e '@["ipv4-address"][0].address')
+	up_prefix=$(printf '%s' "$state" | jsonfilter -e '@["ipv4-address"][0].mask')
+	lan_ip=$(uci -q get network.lan.ipaddr)
+	case "$lan_ip" in *[!0-9./]*) fail 'A single static LAN IPv4 address is required';; esac
+	case "$lan_ip" in
+	*/*) lan_cidr=$lan_ip;;
+	*)
+		mask=$(uci -q get network.lan.netmask || echo 255.255.255.0)
+		prefix=$(awk -v mask="$mask" 'BEGIN {
+			if (split(mask,a,".") != 4) exit 1;
+			for (i=1;i<=4;i++) {
+				if (a[i] !~ /^[0-9]+$/ || a[i]>255) exit 1;
+				for (b=7;b>=0;b--) {
+					if (int(a[i]/(2^b))%2) { if (zero) exit 1; prefix++; }
+					else zero=1;
+				}
+			}
+			print prefix+0;
+		}') || fail 'Invalid LAN netmask'
+		lan_cidr="$lan_ip/$prefix";;
+	esac
+	lan_calc=$(ipcalc.sh "$lan_cidr") || fail 'Invalid LAN IPv4 address'
+	lan_prefix=$(printf '%s\n' "$lan_calc" | sed -n 's/^PREFIX=//p')
+	lan_net=$(printf '%s\n' "$lan_calc" | sed -n 's/^NETWORK=//p')
+	up_net=$(ipcalc.sh "$up_ip/$up_prefix" | sed -n 's/^NETWORK=//p')
+	if [ "$lan_net" = "$(ipcalc.sh "$up_ip/$lan_prefix" | sed -n 's/^NETWORK=//p')" ] ||
+	   [ "$up_net" = "$(ipcalc.sh "${lan_ip%/*}/$up_prefix" | sed -n 's/^NETWORK=//p')" ]; then
+		fail 'Use a separate LAN management subnet before enabling IPv4 relay'
+	fi
+	if uci -q get network.wwan6 >/dev/null; then
+		[ "$(uci -q get network.wwan6.device)" = @wwan ] || fail 'Custom wwan6 devices require manual setup'
+	fi
+	[ "$(uci -q get nexelia.client.saved || echo 0)" != 1 ] || fail 'Restore routed mode before retrying'
+	[ -e /etc/config/nexelia ] || touch /etc/config/nexelia
+	uci set nexelia.client=client
+	for key in ignore ra dhcpv6 ndp; do save "dhcp.lan.$key" "dhcp_$key"; done
+	for key in flow_offloading flow_offloading_hw; do save "firewall.@defaults[0].$key" "$key"; done
+	for net in wwan wwan6; do
+		case " $(uci -q get "$wan.network") " in *" $net "*) value=1;; *) value=0;; esac
+		uci set "nexelia.client.was_$net=$value"
+	done
+	uci set nexelia.client.saved=1; uci set nexelia.client.confirmed=0
+	uci set nexelia.client.mode=relay; uci commit nexelia
+	token=$(cat /proc/sys/kernel/random/uuid)
+	printf '%s' "$token" > "$pending"
+	# A new token prevents an older timer from reverting a later attempt.
+	setsid sh -c 'sleep 180; [ "$(cat /tmp/ax50-client-mode.pending 2>/dev/null)" != "$1" ] || /usr/libexec/ax50-client-mode routed' sh "$token" </dev/null >/tmp/ax50-client-mode-rollback.log 2>&1 &
+	uci set dhcp.lan.ignore=1
+	for key in ra dhcpv6 ndp; do uci set "dhcp.lan.$key=disabled"; done
+	for key in flow_offloading flow_offloading_hw; do uci set "firewall.@defaults[0].$key=0"; done
+	for net in wwan wwan6; do
+		uci -q del_list "$wan.network=$net" || true
+		uci add_list "$lan.network=$net"
+	done
+	uci commit dhcp; uci commit firewall
+	/etc/init.d/dnsmasq restart
+	/etc/init.d/odhcpd restart
+	/etc/init.d/firewall reload
+	/etc/init.d/ax50-relay enable
+	/etc/init.d/ax50-relay restart
+	mode=relay; status
+	;;
+*) fail 'Choose status, relay, confirm or routed';;
+esac
