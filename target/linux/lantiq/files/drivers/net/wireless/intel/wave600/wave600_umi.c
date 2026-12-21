@@ -87,11 +87,12 @@ struct wave600_umi_mib {
 	u8 value[80];
 } __packed;
 
-/* UMI_MBSS_PRE_ACTIVATE_HDR */
+/* UMI_MBSS_PRE_ACTIVATE (vendor mhi_umi_propr.h:34-38, 16 bytes) */
 struct wave600_umi_mbss_pre_activate {
 	u16 status;
 	u8 coexistence_enabled;
 	u8 intolerant_40mhz;
+	__le32 stored_cal_chan_bitmap[3];
 } __packed;
 
 /* UMI_BEACON_INTERVAL_t */
@@ -1659,19 +1660,108 @@ int wave600_send_beacon(struct wave600_vap *vap,
 	/*
 	 * Keep the template buffer persistently mapped in host DDR: the FullMAC
 	 * ARC firmware periodic beacon engine DMAs this buffer across PCIe
-	 * on every beacon interval (~100ms). Free old buffer if reallocated.
+	 * on every beacon interval (~100ms). Defer freeing the previous buffer
+	 * until BEACON_TEMPLATE_WAS_SET_IND (0x333E) confirms FW switched to
+	 * the new template, avoiding DMA use-after-free during change_beacon().
 	 */
-	if (vap->beacon_buf) {
-		dma_unmap_single(wdev->dev, vap->beacon_dma, vap->beacon_len,
-				 DMA_TO_DEVICE);
-		kfree(vap->beacon_buf);
+	{
+		unsigned long flags;
+		void *drop_buf = NULL;
+		dma_addr_t drop_dma = 0;
+		size_t drop_len = 0;
+
+		spin_lock_irqsave(&vap->beacon_lock, flags);
+		if (vap->prev_beacon_buf) {
+			drop_buf = vap->prev_beacon_buf;
+			drop_dma = vap->prev_beacon_dma;
+			drop_len = vap->prev_beacon_len;
+		}
+		vap->prev_beacon_buf = vap->beacon_buf;
+		vap->prev_beacon_dma = vap->beacon_dma;
+		vap->prev_beacon_len = vap->beacon_len;
+		vap->beacon_buf = buf;
+		vap->beacon_dma = dma;
+		vap->beacon_len = total;
+		vap->beacon_set_params = p;
+		spin_unlock_irqrestore(&vap->beacon_lock, flags);
+
+		if (drop_buf) {
+			dma_unmap_single(wdev->dev, drop_dma, drop_len, DMA_TO_DEVICE);
+			kfree(drop_buf);
+		}
 	}
-	vap->beacon_buf = buf;
-	vap->beacon_dma = dma;
-	vap->beacon_len = total;
-	vap->beacon_set_params = p;
 
 	return 0;
+}
+
+void wave600_vap_free_prev_beacon(struct wave600_vap *vap)
+{
+	struct wave600_dev *wdev;
+	unsigned long flags;
+	void *buf = NULL;
+	dma_addr_t dma = 0;
+	size_t len = 0;
+
+	if (!vap || !vap->radio || !vap->radio->wdev)
+		return;
+
+	wdev = vap->radio->wdev;
+	spin_lock_irqsave(&vap->beacon_lock, flags);
+	if (vap->prev_beacon_buf) {
+		buf = vap->prev_beacon_buf;
+		dma = vap->prev_beacon_dma;
+		len = vap->prev_beacon_len;
+		vap->prev_beacon_buf = NULL;
+		vap->prev_beacon_dma = 0;
+		vap->prev_beacon_len = 0;
+	}
+	spin_unlock_irqrestore(&vap->beacon_lock, flags);
+
+	if (buf) {
+		dma_unmap_single(wdev->dev, dma, len, DMA_TO_DEVICE);
+		kfree(buf);
+	}
+}
+
+void wave600_vap_free_beacons(struct wave600_vap *vap)
+{
+	struct wave600_dev *wdev;
+	unsigned long flags;
+	void *buf = NULL, *prev_buf = NULL;
+	dma_addr_t dma = 0, prev_dma = 0;
+	size_t len = 0, prev_len = 0;
+
+	if (!vap || !vap->radio || !vap->radio->wdev)
+		return;
+
+	wdev = vap->radio->wdev;
+	spin_lock_irqsave(&vap->beacon_lock, flags);
+	if (vap->beacon_buf) {
+		buf = vap->beacon_buf;
+		dma = vap->beacon_dma;
+		len = vap->beacon_len;
+		vap->beacon_buf = NULL;
+		vap->beacon_dma = 0;
+		vap->beacon_len = 0;
+	}
+	if (vap->prev_beacon_buf) {
+		prev_buf = vap->prev_beacon_buf;
+		prev_dma = vap->prev_beacon_dma;
+		prev_len = vap->prev_beacon_len;
+		vap->prev_beacon_buf = NULL;
+		vap->prev_beacon_dma = 0;
+		vap->prev_beacon_len = 0;
+	}
+	spin_unlock_irqrestore(&vap->beacon_lock, flags);
+
+	if (buf) {
+		dma_unmap_single(wdev->dev, dma, len, DMA_TO_DEVICE);
+		kfree(buf);
+	}
+	if (prev_buf) {
+		dma_unmap_single(wdev->dev, prev_dma, prev_len, DMA_TO_DEVICE);
+		kfree(prev_buf);
+	}
 }
 
 int wave600_chandef_to_params(struct wave600_radio *radio,

@@ -269,8 +269,12 @@ static int wave600_ipc_process_fifo_ind(struct wave600_dev *wdev)
 				dev_dbg(wdev->dev, "continuous interferer ind (0x332a) on radio %u vap %u (slot %u)\n",
 					radio, vap, idx);
 			} else if (msg_id == WAVE600_MC_MAN_BEACON_TEMPLATE_WAS_SET_IND) {
+				struct wave600_radio *r = (radio == 1) ? &wdev->radios[1] : &wdev->radios[0];
+
 				dev_dbg(wdev->dev, "beacon template set ind (0x333e) on radio %u vap %u (slot %u)\n",
 					radio, vap, idx);
+				if (vap < WAVE600_MAX_VAPS_PER_RADIO && r->vaps[vap])
+					wave600_vap_free_prev_beacon(r->vaps[vap]);
 			} else if (msg_id == WAVE600_MC_MAN_CLASS3_ERROR_IND) {
 				dev_dbg(wdev->dev, "class 3 error ind (0x3304) on radio %u vap %u (slot %u)\n",
 					radio, vap, idx);

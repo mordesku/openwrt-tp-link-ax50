@@ -136,10 +136,15 @@ struct wave600_vap {
 	struct wave600_station stations[WAVE600_MAX_STATIONS];
 	u16 num_stations;
 
-	/* Persistent AP beacon template buffer (DMA-mapped for ARC MAC beaconing) */
+	/* Persistent AP beacon template buffer (DMA-mapped for ARC MAC beaconing).
+	 * Double-buffered via prev_beacon_* until BEACON_TEMPLATE_WAS_SET_IND (0x333E). */
+	spinlock_t beacon_lock;
 	void *beacon_buf;
 	dma_addr_t beacon_dma;
 	size_t beacon_len;
+	void *prev_beacon_buf;
+	dma_addr_t prev_beacon_dma;
+	size_t prev_beacon_len;
 
 	/* AP parameters preserved across recovery */
 	u16 beacon_interval;
@@ -366,7 +371,9 @@ void wave600_cal_cleanup(struct wave600_dev *wdev);
 int wave600_cfg80211_init(struct wave600_dev *wdev);
 void wave600_cfg80211_cleanup(struct wave600_dev *wdev);
 int wave600_cfg80211_restore_radio(struct wave600_radio *radio);
-void wave600_cfg80211_abort_scan(struct wave600_radio *radio);
+bool wave600_cfg80211_abort_scan(struct wave600_radio *radio);
+void wave600_vap_free_prev_beacon(struct wave600_vap *vap);
+void wave600_vap_free_beacons(struct wave600_vap *vap);
 void wave600_diag_handlers_probe(struct wave600_dev *wdev);
 int wave600_stats_init(struct wave600_dev *wdev);
 void wave600_stats_cleanup(struct wave600_dev *wdev);

@@ -689,7 +689,7 @@ static int wave600_dma_mgmt_rx(struct wave600_dma *dma, int budget)
 	return processed;
 }
 
-static int wave600_dma_mgmt_tx_clean(struct wave600_dma *dma, int budget)
+static int wave600_dma_mgmt_tx_clean_locked(struct wave600_dma *dma, int budget)
 {
 	struct wave600_dma_ring *r = &dma->mgmt_tx;
 	u32 processed = 0;
@@ -707,6 +707,17 @@ static int wave600_dma_mgmt_tx_clean(struct wave600_dma *dma, int budget)
 	}
 
 	ring_clear_interrupt(r, processed);
+	return processed;
+}
+
+static int wave600_dma_mgmt_tx_clean(struct wave600_dma *dma, int budget)
+{
+	unsigned long flags;
+	int processed;
+
+	spin_lock_irqsave(&dma->tx_lock, flags);
+	processed = wave600_dma_mgmt_tx_clean_locked(dma, budget);
+	spin_unlock_irqrestore(&dma->tx_lock, flags);
 	return processed;
 }
 
@@ -757,7 +768,14 @@ int wave600_dma_mgmt_tx(struct wave600_vap *vap, const u8 *buf, size_t len)
 	}
 
 	spin_lock_irqsave(&dma->tx_lock, flags);
+	wave600_dma_mgmt_tx_clean_locked(dma, 32);
 	slot_idx = r->write_ptr;
+	if (((slot_idx + 1) % r->size) == r->read_ptr) {
+		spin_unlock_irqrestore(&dma->tx_lock, flags);
+		dev_warn_ratelimited(wdev->dev, "mgmt_tx ring full (w=%u r=%u)\n",
+				     slot_idx, r->read_ptr);
+		return -ENOSPC;
+	}
 	slot_va = dma->mgmt_tx_pool + (slot_idx * WAVE600_DMA_MGMT_BUF_SIZE);
 	slot_dma = dma->mgmt_tx_pool_dma + (slot_idx * WAVE600_DMA_MGMT_BUF_SIZE);
 
@@ -827,7 +845,14 @@ int wave600_dma_mgmt_tx_eapol(struct wave600_vap *vap, const u8 *buf, size_t len
 	}
 
 	spin_lock_irqsave(&dma->tx_lock, flags);
+	wave600_dma_mgmt_tx_clean_locked(dma, 32);
 	slot_idx = r->write_ptr;
+	if (((slot_idx + 1) % r->size) == r->read_ptr) {
+		spin_unlock_irqrestore(&dma->tx_lock, flags);
+		dev_warn_ratelimited(wdev->dev, "mgmt_tx ring full (w=%u r=%u)\n",
+				     slot_idx, r->read_ptr);
+		return -ENOSPC;
+	}
 	slot_va = dma->mgmt_tx_pool + (slot_idx * WAVE600_DMA_MGMT_BUF_SIZE);
 	slot_dma = dma->mgmt_tx_pool_dma + (slot_idx * WAVE600_DMA_MGMT_BUF_SIZE);
 
@@ -1929,9 +1954,18 @@ void wave600_dma_cleanup(struct wave600_dev *wdev)
 				  dma->mgmt_tx_pool, dma->mgmt_tx_pool_dma);
 		dma->mgmt_tx_pool = NULL;
 	}
-	for (i = 0; i < WAVE600_DMA_RING_SIZE; i++)
-		if (dma->tx_skbs[i])
+	for (i = 0; i < WAVE600_DMA_RING_SIZE; i++) {
+		if (dma->tx_skbs[i]) {
+			if (dma->tx_dma[i]) {
+				dma_unmap_single(wdev->dev, dma->tx_dma[i],
+						 dma->tx_len[i], DMA_TO_DEVICE);
+				dma->tx_dma[i] = 0;
+				dma->tx_len[i] = 0;
+			}
 			dev_kfree_skb_any(dma->tx_skbs[i]);
+			dma->tx_skbs[i] = NULL;
+		}
+	}
 	dc_rings_free(wdev, dma);
 	wave600_dma_ring_free(wdev, &dma->mgmt_rx);
 	wave600_dma_ring_free(wdev, &dma->mgmt_tx);

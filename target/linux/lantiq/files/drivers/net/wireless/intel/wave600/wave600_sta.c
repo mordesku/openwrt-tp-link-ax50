@@ -350,12 +350,18 @@ int wave600_cfg80211_add_station(struct wiphy *wiphy,
 				    WAVE600_MC_MAN_STA_ADD_CFM,
 				    &req, sizeof(req), &cfm, sizeof(cfm), 2000,
 				    vap->vap_id);
-	if (ret) {
+	if (ret || cfm.status != W600_UMI_OK) {
 		struct wave600_umi_remove_sid rem_req;
 		struct wave600_umi_remove_sid rem_cfm;
 
-		dev_warn(wdev->dev, "Radio %u VAP %u STA_ADD IPC failed: %d\n",
-			 radio->radio_idx, vap->vap_id, ret);
+		if (ret) {
+			dev_warn(wdev->dev, "Radio %u VAP %u STA_ADD IPC failed: %d\n",
+				 radio->radio_idx, vap->vap_id, ret);
+		} else {
+			dev_warn(wdev->dev, "Radio %u VAP %u STA_ADD rejected by FW: status=%u\n",
+				 radio->radio_idx, vap->vap_id, cfm.status);
+			ret = -EIO;
+		}
 		/* Cleanup allocated SID on error */
 		memset(&rem_req, 0, sizeof(rem_req));
 		rem_req.sid = sid_cfm.sid;

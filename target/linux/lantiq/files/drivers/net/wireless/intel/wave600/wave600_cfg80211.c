@@ -516,14 +516,7 @@ static void wave600_stop_vap_ap(struct wave600_vap *vap)
 			 radio->radio_idx, vap->vap_id, ret);
 	vap->vap_added = false;
 
-	if (vap->beacon_buf) {
-		dma_unmap_single(wdev->dev, vap->beacon_dma, vap->beacon_len,
-				 DMA_TO_DEVICE);
-		kfree(vap->beacon_buf);
-		vap->beacon_buf = NULL;
-		vap->beacon_dma = 0;
-		vap->beacon_len = 0;
-	}
+	wave600_vap_free_beacons(vap);
 
 	vap->ap_started = false;
 	vap->is_secure = false;
@@ -588,6 +581,7 @@ static int wave600_cfg80211_set_channel(struct wiphy *wiphy,
 					struct cfg80211_chan_def *chandef)
 {
 	struct wave600_radio *radio = wave600_wiphy_to_radio(wiphy);
+	struct wave600_dev *wdev = radio->wdev;
 	u8 chan, width, low_chan, primary_idx = 0;
 	int ret;
 
@@ -595,15 +589,25 @@ static int wave600_cfg80211_set_channel(struct wiphy *wiphy,
 	if (ret)
 		return ret;
 
+	mutex_lock(&radio->vap_lock);
 	radio->ap_channel = chan;
 	radio->ap_width = width;
 	radio->ap_freq = chandef->chan->center_freq;
+	radio->ap_low_chan = low_chan;
+	radio->ap_primary_idx = primary_idx;
 	radio->chandef = *chandef;
 
-	if (!wave600_radio_any_ap_started(radio))
+	if (!wave600_radio_any_ap_started(radio)) {
+		mutex_unlock(&radio->vap_lock);
 		return 0;
+	}
 
-	dev_info(radio->wdev->dev, "Radio %u set_channel: band %s channel %u (low %u, idx %u, width %u)\n",
+	if (wdev->state != W600_STATE_RUNNING || atomic_read(&wdev->in_recovery)) {
+		mutex_unlock(&radio->vap_lock);
+		return -EBUSY;
+	}
+
+	dev_info(wdev->dev, "Radio %u set_channel: band %s channel %u (low %u, idx %u, width %u)\n",
 		 radio->radio_idx, (radio->radio_idx == 1) ? "5GHz" : "2.4GHz",
 		 chan, low_chan, primary_idx, width);
 
@@ -614,11 +618,14 @@ static int wave600_cfg80211_set_channel(struct wiphy *wiphy,
 	ret = wave600_send_set_chan(radio, low_chan, width, primary_idx,
 				    W600_SWITCH_TYPE_NORMAL, 0);
 	if (ret) {
-		dev_err(radio->wdev->dev, "Radio %u set_channel: SET_CHAN failed: %d\n",
+		dev_err(wdev->dev, "Radio %u set_channel: SET_CHAN failed: %d\n",
 			radio->radio_idx, ret);
+		mutex_unlock(&radio->vap_lock);
 		return ret;
 	}
 
+	radio->last_switch_type = W600_SWITCH_TYPE_NORMAL;
+	mutex_unlock(&radio->vap_lock);
 	return 0;
 }
 
@@ -626,31 +633,47 @@ static int wave600_cfg80211_channel_switch(struct wiphy *wiphy,
 					   struct net_device *ndev,
 					   struct cfg80211_csa_settings *params)
 {
-	struct wave600_radio *radio = wave600_wiphy_to_radio(wiphy);
+	struct wave600_vap *vap = wave600_ndev_to_vap(ndev);
+	struct wave600_radio *radio = vap ? vap->radio : wave600_wiphy_to_radio(wiphy);
+	struct wave600_dev *wdev = radio->wdev;
 	u8 chan, width, low_chan, primary_idx = 0;
+	u16 bi, chan_switch_time;
 	int ret;
 
 	ret = wave600_chandef_to_params(radio, &params->chandef, &chan, &width, &low_chan, &primary_idx);
 	if (ret)
 		return ret;
 
-	dev_info(radio->wdev->dev, "Radio %u channel_switch: band %s channel %d -> %d (low %u, idx %u, width %d)\n",
+	mutex_lock(&radio->vap_lock);
+	if (wdev->state != W600_STATE_RUNNING || atomic_read(&wdev->in_recovery)) {
+		mutex_unlock(&radio->vap_lock);
+		return -EBUSY;
+	}
+
+	dev_info(wdev->dev, "Radio %u channel_switch: band %s channel %d -> %d (low %u, idx %u, width %d)\n",
 		 radio->radio_idx, (radio->radio_idx == 1) ? "5GHz" : "2.4GHz",
 		 radio->ap_channel, chan, low_chan, primary_idx, width);
 
 	/* CSA: vendor core_cfg_set_chan sets switch_type=ST_CSA and
 	 * chan_switch_time = nb_beacons * beacon_interval_ms. */
-	u16 chan_switch_time = params->count * W600_BEACON_INT;
+	bi = (vap && vap->beacon_interval) ? vap->beacon_interval : W600_BEACON_INT;
+	chan_switch_time = params->count * bi;
 	ret = wave600_send_set_chan(radio, low_chan, width, primary_idx,
 				    W600_SWITCH_TYPE_CSA, chan_switch_time);
 	if (ret) {
-		dev_err(radio->wdev->dev, "Radio %u channel_switch: SET_CHAN failed: %d\n", radio->radio_idx, ret);
+		dev_err(wdev->dev, "Radio %u channel_switch: SET_CHAN failed: %d\n", radio->radio_idx, ret);
+		mutex_unlock(&radio->vap_lock);
 		return ret;
 	}
 
 	radio->ap_channel = chan;
+	radio->ap_width = width;
 	radio->ap_freq = params->chandef.chan->center_freq;
+	radio->ap_low_chan = low_chan;
+	radio->ap_primary_idx = primary_idx;
+	radio->last_switch_type = W600_SWITCH_TYPE_CSA;
 	radio->chandef = params->chandef;
+	mutex_unlock(&radio->vap_lock);
 
 	cfg80211_ch_switch_notify(ndev, &params->chandef, 0);
 	return 0;
@@ -693,6 +716,9 @@ static int wave600_cfg80211_start_radar_detection(struct wiphy *wiphy,
 
 	if (radio->radio_idx == 0)
 		return -EOPNOTSUPP;
+
+	if (wdev->state != W600_STATE_RUNNING || atomic_read(&wdev->in_recovery))
+		return -EBUSY;
 
 	ret = wave600_chandef_to_params(radio, chandef, &chan, &width, &low_chan, &primary_idx);
 	if (ret)
@@ -739,18 +765,27 @@ static int wave600_cfg80211_start_radar_detection(struct wiphy *wiphy,
 		wave600_send_bf_mode(radio, WAVE600_BF_MODE_NON_BF);
 		wave600_send_txop_mode(radio, WAVE600_GEN6_ALL_STA_SID, WAVE600_TXOP_MODE_INVALID);
 	}
-	mutex_unlock(&radio->vap_lock);
 
-	/* Vendor core_config.c:867: Always configure TPC limits before SET_CHAN */
-	wave600_send_tpc_config(radio, chan, true);
-	wave600_send_tpc_ant_params(radio, chan, true);
+	/* Vendor core_config.c:707-734: avoid resending duplicate SET_CHAN(ST_SCAN)
+	 * for the exact same channel/width (e.g. after CAC abort during boot reload). */
+	if (!(radio->last_switch_type == W600_SWITCH_TYPE_SCAN &&
+	      radio->ap_low_chan == low_chan &&
+	      radio->ap_width == width &&
+	      radio->ap_primary_idx == primary_idx)) {
+		/* Vendor core_config.c:867: Always configure TPC limits before SET_CHAN */
+		wave600_send_tpc_config(radio, chan, true);
+		wave600_send_tpc_ant_params(radio, chan, true);
 
-	ret = wave600_send_set_chan(radio, low_chan, width, primary_idx,
-				    W600_SWITCH_TYPE_SCAN, 0);
-	if (ret) {
-		dev_err(wdev->dev, "Radio %u start_radar_detection: SET_CHAN failed: %d\n",
-			radio->radio_idx, ret);
-		return ret;
+		ret = wave600_send_set_chan(radio, low_chan, width, primary_idx,
+					    W600_SWITCH_TYPE_SCAN, 0);
+		if (ret) {
+			dev_err(wdev->dev, "Radio %u start_radar_detection: SET_CHAN failed: %d\n",
+				radio->radio_idx, ret);
+			goto err_unlock;
+		}
+	} else {
+		dev_info(wdev->dev, "Radio %u start_radar_detection: already in SCAN on ch %u (width %u), skipping duplicate SET_CHAN\n",
+			 radio->radio_idx, chan, width);
 	}
 
 	radio->ap_channel = chan;
@@ -765,6 +800,7 @@ static int wave600_cfg80211_start_radar_detection(struct wiphy *wiphy,
 	radio->cac_in_progress = true;
 
 	schedule_delayed_work(&radio->cac_work, msecs_to_jiffies(cac_time_ms));
+	mutex_unlock(&radio->vap_lock);
 
 	return 0;
 
@@ -941,18 +977,18 @@ finish_scan:
 	cfg80211_scan_done(req, &info);
 }
 
-void wave600_cfg80211_abort_scan(struct wave600_radio *radio)
+bool wave600_cfg80211_abort_scan(struct wave600_radio *radio)
 {
 	struct cfg80211_scan_request *req = NULL;
 	struct cfg80211_scan_info info = { .aborted = true };
 
 	if (!radio)
-		return;
+		return false;
 
 	mutex_lock(&radio->scan_lock);
 	if (!radio->scan_in_progress) {
 		mutex_unlock(&radio->scan_lock);
-		return;
+		return false;
 	}
 	radio->scan_aborted = true;
 	mutex_unlock(&radio->scan_lock);
@@ -970,8 +1006,11 @@ void wave600_cfg80211_abort_scan(struct wave600_radio *radio)
 	}
 	mutex_unlock(&radio->scan_lock);
 
-	if (req)
+	if (req) {
 		cfg80211_scan_done(req, &info);
+		return true;
+	}
+	return false;
 }
 
 static int wave600_cfg80211_scan(struct wiphy *wiphy,
@@ -998,67 +1037,54 @@ static int wave600_cfg80211_scan(struct wiphy *wiphy,
 	if (request->n_ssids > 16 || request->ie_len > 2048)
 		return -EINVAL;
 
+	/* Enforce consistent lock hierarchy: vap_lock -> scan_lock (matching stop_ap) */
+	mutex_lock(&radio->vap_lock);
 	mutex_lock(&radio->scan_lock);
 	if (radio->scan_in_progress || radio->cac_in_progress) {
 		mutex_unlock(&radio->scan_lock);
+		mutex_unlock(&radio->vap_lock);
 		return -EBUSY;
 	}
 
 	is_5g = (request->channels[0]->band == NL80211_BAND_5GHZ);
 
-	mutex_lock(&radio->vap_lock);
 	if (!vap->vap_added) {
 		ret = wave600_send_vap_db_add(vap);
-		if (ret) {
-			mutex_unlock(&radio->vap_lock);
+		if (ret)
 			goto err_unlock;
-		}
 		if (vap->vap_id == 0) {
 			ret = wave600_send_mib_ieee_addr(vap);
-			if (ret) {
-				mutex_unlock(&radio->vap_lock);
+			if (ret)
 				goto err_unlock;
-			}
 		}
 		if (!radio->preactivated) {
 			ret = wave600_send_mib_pre_activate(radio, is_5g, 0, 0);
-			if (ret) {
-				mutex_unlock(&radio->vap_lock);
+			if (ret)
 				goto err_unlock;
-			}
 			ret = wave600_send_mib_spectrum_mode(radio, 0);
-			if (ret) {
-				mutex_unlock(&radio->vap_lock);
+			if (ret)
 				goto err_unlock;
-			}
 			ret = wave600_send_pre_activate(radio);
-			if (ret) {
-				mutex_unlock(&radio->vap_lock);
+			if (ret)
 				goto err_unlock;
-			}
 			radio->preactivated = true;
 		}
 		ret = wave600_send_add_vap(vap, is_5g);
-		if (ret) {
-			mutex_unlock(&radio->vap_lock);
+		if (ret)
 			goto err_unlock;
-		}
 		vap->vap_added = true;
 	}
 
 	if (!radio->radio_enabled) {
 		ret = wave600_send_enable_radio(radio, 1);
-		if (ret) {
-			mutex_unlock(&radio->vap_lock);
+		if (ret)
 			goto err_unlock;
-		}
 		radio->radio_enabled = true;
 		wave600_send_he_mu_operation(radio, 1);
 		wave600_send_bf_mode(radio, WAVE600_BF_MODE_NON_BF);
 		wave600_send_txop_mode(radio, WAVE600_GEN6_ALL_STA_SID,
 				       WAVE600_TXOP_MODE_INVALID);
 	}
-	mutex_unlock(&radio->vap_lock);
 
 	radio->scan_req = request;
 	radio->scan_vap = vap;
@@ -1069,10 +1095,12 @@ static int wave600_cfg80211_scan(struct wiphy *wiphy,
 
 	schedule_delayed_work(&radio->scan_work, 0);
 	mutex_unlock(&radio->scan_lock);
+	mutex_unlock(&radio->vap_lock);
 	return 0;
 
 err_unlock:
 	mutex_unlock(&radio->scan_lock);
+	mutex_unlock(&radio->vap_lock);
 	return ret;
 }
 
@@ -1081,7 +1109,24 @@ static void wave600_cfg80211_abort_scan_op(struct wiphy *wiphy,
 {
 	struct wave600_radio *radio = wave600_wiphy_to_radio(wiphy);
 
-	wave600_cfg80211_abort_scan(radio);
+	if (wave600_cfg80211_abort_scan(radio)) {
+		struct wave600_dev *wdev = radio->wdev;
+
+		mutex_lock(&radio->vap_lock);
+		if (wdev && wdev->state == W600_STATE_RUNNING &&
+		    !atomic_read(&wdev->in_recovery) &&
+		    wave600_radio_any_ap_started(radio) && radio->ap_channel &&
+		    radio->last_switch_type == W600_SWITCH_TYPE_SCAN) {
+			bool ap_5g = (radio->ap_freq >= 5000);
+
+			wave600_send_tpc_config(radio, radio->ap_channel, ap_5g);
+			wave600_send_tpc_ant_params(radio, radio->ap_channel, ap_5g);
+			wave600_send_set_chan(radio, radio->ap_low_chan, radio->ap_width,
+					      radio->ap_primary_idx, W600_SWITCH_TYPE_NORMAL, 0);
+			radio->last_switch_type = W600_SWITCH_TYPE_NORMAL;
+		}
+		mutex_unlock(&radio->vap_lock);
+	}
 }
 
 static int wave600_cfg80211_get_channel(struct wiphy *wiphy,
@@ -1158,6 +1203,7 @@ wave600_alloc_vap(struct wave600_radio *radio, const char *name,
 	}
 	eth_hw_addr_set(ndev, mac);
 
+	spin_lock_init(&vap->beacon_lock);
 	vap->radio = radio;
 	vap->vap_id = (u8)vap_id;
 	vap->precreated = precreated;
@@ -1462,7 +1508,14 @@ static int wave600_cfg80211_del_key(struct wiphy *wiphy,
 				    bool pairwise,
 				    const u8 *mac_addr)
 {
-	struct wave600_radio *radio = wave600_wiphy_to_radio(wiphy);
+	struct wave600_vap *vap = wave600_ndev_to_vap(ndev);
+	struct wave600_radio *radio = vap ? vap->radio : wave600_wiphy_to_radio(wiphy);
+
+	if (!pairwise && vap && key_index < ARRAY_SIZE(vap->group_keys)) {
+		vap->group_keys[key_index].valid = false;
+		if (vap->has_default_group_key && vap->default_group_key_idx == key_index)
+			vap->has_default_group_key = false;
+	}
 
 	dev_dbg(radio->wdev->dev, "Radio %u del_key: key_idx=%u pairwise=%d\n",
 		radio->radio_idx, key_index, pairwise);
@@ -1494,6 +1547,14 @@ static int wave600_set_default_key_idx(struct wave600_vap *vap,
 			 "Radio %u VAP %u SET_DEFAULT_KEY (type %u idx %u) IPC failed: %d\n",
 			 radio->radio_idx, vap->vap_id, key_type, key_index, ret);
 		return ret;
+	}
+
+	if (cfm.status) {
+		dev_warn(wdev->dev,
+			 "Radio %u VAP %u SET_DEFAULT_KEY (type %u idx %u) rejected by FW: status=%u\n",
+			 radio->radio_idx, vap->vap_id, key_type, key_index,
+			 le16_to_cpu(cfm.status));
+		return -EIO;
 	}
 
 	return 0;
@@ -2119,7 +2180,6 @@ err_wiphy:
 
 static void wave600_radio_cleanup(struct wave600_radio *radio)
 {
-	struct wave600_dev *wdev = radio->wdev;
 	struct ieee80211_supported_band *band;
 	int i;
 
@@ -2134,14 +2194,7 @@ static void wave600_radio_cleanup(struct wave600_radio *radio)
 		if (!vap)
 			continue;
 
-		if (vap->beacon_buf) {
-			dma_unmap_single(wdev->dev, vap->beacon_dma, vap->beacon_len,
-					 DMA_TO_DEVICE);
-			kfree(vap->beacon_buf);
-			vap->beacon_buf = NULL;
-			vap->beacon_dma = 0;
-			vap->beacon_len = 0;
-		}
+		wave600_vap_free_beacons(vap);
 		if (vap->ndev) {
 			wave600_dma_unbind_vap(vap);
 			unregister_netdev(vap->ndev);
