@@ -38,9 +38,20 @@
 
 /* vendor mhi_statistics_manager_enums.h StatisticType_e (subset) */
 #define WAVE600_STAT_TYPE_HOSTIF_COUNTERS	0
+#define WAVE600_STAT_TYPE_RX_COUNTERS		1
 #define WAVE600_STAT_TYPE_BAA_COUNTERS		2
 #define WAVE600_STAT_TYPE_LINK_ADAPTATION	7
+#define WAVE600_STAT_TYPE_PER_CLIENT_TX		13
 #define WAVE600_STAT_TYPE_GENERAL_STATS		14
+
+/* Per-SID MHI traffic counter subtypes (vendor hw_mmb.c _hw_mhi_stats_sta_list) */
+#define W600_HOSTIF_RX_OUT_STA_BYTES		16
+#define W600_RX_RD_COUNT			0
+#define W600_RX_SW_UPDATE_DROP			9
+#define W600_BAA_MPDU_TRANSMITTED		25
+#define W600_BAA_MPDU_BYTE_TRANSMITTED		26
+#define W600_PCT_RETRY_COUNT			0
+#define W600_PCT_RETRY_EXHAUSTED_COUNT		2
 
 /* vendor LinkAdaptationStats_e subtypes carrying actual FW TX power.
  * unitSize=1 byte per entry, STAT_PW_PER_DBM=2 -> byte value / 2 = dBm.
@@ -103,6 +114,11 @@ static DEFINE_MUTEX(wave600_stats_lock);
 static u16 stat_le16(const u8 *p)
 {
 	return (u16)(p[0] | (p[1] << 8));
+}
+
+static u32 stat_le32(const u8 *p)
+{
+	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
 }
 
 static u8 stat_entry_type(const struct wave600_stats_entry *e)
@@ -429,6 +445,48 @@ static u32 wave600_calc_bitrate(u8 mode, u8 cbw, u8 scp, u8 mcs, u8 nss)
 	return 0;
 }
 
+static void stat_resolve_sta_cntr(const struct wave600_stats_entry *tab,
+				  u32 entries,
+				  const struct wave600_chi_stats_mgr_ext *ext,
+				  u32 db_size,
+				  unsigned int type, unsigned int subtype,
+				  struct wave600_sta_cntr_off *out)
+{
+	int start;
+	const struct wave600_stats_entry *e;
+
+	memset(out, 0, sizeof(*out));
+	start = stat_find_type(tab, entries, ext, type);
+	if (start < 0 || (u32)(start + subtype) >= entries)
+		return;
+
+	e = &tab[start + subtype];
+	if (stat_entry_type(e) != type || stat_entry_unit(e) != 4 ||
+	    !stat_entry_fits(e, db_size))
+		return;
+
+	out->start_offset = stat_entry_offset(e);
+	out->stride = e->next_idx_offset ? e->next_idx_offset : 4;
+	out->dim1 = stat_entry_dim1(e);
+	out->valid = true;
+}
+
+static bool stat_read_sta_cntr(const u8 *db, u32 db_size,
+			       const struct wave600_sta_cntr_off *off,
+			       u32 sid, u32 *val)
+{
+	u32 byte_off;
+
+	if (!off->valid || sid >= off->dim1)
+		return false;
+	byte_off = (u32)off->start_offset + sid * (u32)off->stride;
+	if (byte_off + 4 > db_size)
+		return false;
+
+	*val = stat_le32(db + byte_off);
+	return true;
+}
+
 /*
  * Vendor init path (hw_mmb.c hw_mmb_card_fin step HW_MHI_STATISTIC): the
  * descriptor table is fetched exactly ONCE during card finalize, right
@@ -545,6 +603,39 @@ int wave600_stats_init(struct wave600_dev *wdev)
 			stats->la_nss_off = stat_entry_offset(&tab[stats->la_start + 17]);
 	}
 
+	{
+		static const struct {
+			enum wave600_sta_cntr_id id;
+			unsigned int type;
+			unsigned int subtype;
+		} sta_cntr_cfg[] = {
+			{ W600_STA_CNTR_TX_PACKETS, WAVE600_STAT_TYPE_BAA_COUNTERS,    W600_BAA_MPDU_TRANSMITTED },
+			{ W600_STA_CNTR_TX_BYTES,   WAVE600_STAT_TYPE_BAA_COUNTERS,    W600_BAA_MPDU_BYTE_TRANSMITTED },
+			{ W600_STA_CNTR_RX_PACKETS, WAVE600_STAT_TYPE_RX_COUNTERS,     W600_RX_RD_COUNT },
+			{ W600_STA_CNTR_RX_BYTES,   WAVE600_STAT_TYPE_HOSTIF_COUNTERS, W600_HOSTIF_RX_OUT_STA_BYTES },
+			{ W600_STA_CNTR_TX_RETRIES, WAVE600_STAT_TYPE_PER_CLIENT_TX,   W600_PCT_RETRY_COUNT },
+			{ W600_STA_CNTR_TX_FAILED,  WAVE600_STAT_TYPE_PER_CLIENT_TX,   W600_PCT_RETRY_EXHAUSTED_COUNT },
+			{ W600_STA_CNTR_RX_DROPPED, WAVE600_STAT_TYPE_RX_COUNTERS,     W600_RX_SW_UPDATE_DROP },
+		};
+		u32 entries = tab_size / sizeof(*tab);
+		unsigned int c;
+
+		for (c = 0; c < ARRAY_SIZE(sta_cntr_cfg); c++)
+			stat_resolve_sta_cntr(tab, entries, ext, db_size,
+					      sta_cntr_cfg[c].type,
+					      sta_cntr_cfg[c].subtype,
+					      &stats->sta_cntrs[sta_cntr_cfg[c].id]);
+
+		dev_info(wdev->dev, "fw_stats init: per-SID counters valid=[tx_p:%d tx_b:%d rx_p:%d rx_b:%d ret:%d fail:%d rdrop:%d]\n",
+			 stats->sta_cntrs[W600_STA_CNTR_TX_PACKETS].valid,
+			 stats->sta_cntrs[W600_STA_CNTR_TX_BYTES].valid,
+			 stats->sta_cntrs[W600_STA_CNTR_RX_PACKETS].valid,
+			 stats->sta_cntrs[W600_STA_CNTR_RX_BYTES].valid,
+			 stats->sta_cntrs[W600_STA_CNTR_TX_RETRIES].valid,
+			 stats->sta_cntrs[W600_STA_CNTR_TX_FAILED].valid,
+			 stats->sta_cntrs[W600_STA_CNTR_RX_DROPPED].valid);
+	}
+
 	stats->table_valid = true;
 
 	/*
@@ -600,12 +691,15 @@ void wave600_stats_cleanup(struct wave600_dev *wdev)
 	kfree(stats->table);
 	stats->table = NULL;
 	stats->table_valid = false;
+	memset(stats->sta_cntrs, 0, sizeof(stats->sta_cntrs));
 }
 
 void wave600_stats_update_telemetry(struct wave600_dev *wdev)
 {
 	struct wave600_stats *stats = &wdev->stats;
 	bool has_stations = false;
+	bool stats_locked = false;
+	bool db_updated = false;
 	int r, v, i;
 
 	if (wdev->state != W600_STATE_RUNNING || atomic_read(&wdev->in_recovery))
@@ -651,14 +745,21 @@ void wave600_stats_update_telemetry(struct wave600_dev *wdev)
 			dev_dbg(wdev->dev, "telemetry: PHY_STATUS_REQ failed: %d\n", ret);
 	}
 
-	/* 2. Fetch MHI Statistics via UMI 0x0460 */
-	if (stats->db && stats->db_size) {
-		int ret = wave600_stats_send(wdev,
-					     WAVE600_UM_MAN_GET_STATISTICS_DATA_REQ,
-					     WAVE600_MC_MAN_GET_STATISTICS_DATA_CFM,
-					     stats->db_dma, (u16)stats->db_size);
-		if (ret)
+	/* 2. Fetch MHI Statistics via UMI 0x0460 (serialize with sysfs fw_stats dump) */
+	if (stats->db && stats->db_size && mutex_trylock(&wave600_stats_lock)) {
+		int ret;
+
+		stats_locked = true;
+		ret = wave600_stats_send(wdev,
+					 WAVE600_UM_MAN_GET_STATISTICS_DATA_REQ,
+					 WAVE600_MC_MAN_GET_STATISTICS_DATA_CFM,
+					 stats->db_dma, (u16)stats->db_size);
+		if (ret) {
 			dev_dbg(wdev->dev, "telemetry: GET_STATISTICS_DATA_REQ failed: %d\n", ret);
+		} else {
+			dma_rmb();
+			db_updated = true;
+		}
 	}
 
 	/* 3. Update stations across active VAPs on active radios */
@@ -725,7 +826,7 @@ void wave600_stats_update_telemetry(struct wave600_dev *wdev)
 			}
 
 			/* Decode TX Link Adaptation metrics from stats->db */
-			if (stats->db && stats->la_bw_off >= 0 && stats->la_mode_off >= 0 &&
+			if (db_updated && stats->la_bw_off >= 0 && stats->la_mode_off >= 0 &&
 			    stats->la_mcs_off >= 0 && stats->la_nss_off >= 0 && stats->la_scp_off >= 0) {
 				const u8 *db = (const u8 *)stats->db;
 				u8 cbw = db[stats->la_bw_off + sid];
@@ -791,9 +892,78 @@ void wave600_stats_update_telemetry(struct wave600_dev *wdev)
 				 * RX rate_info at its legacy defaults.
 				 */
 			}
+
+			/* Decode per-SID MHI traffic counters (includes DC_MODE_0 offloaded traffic) */
+			if (db_updated &&
+			    stats->sta_cntrs[W600_STA_CNTR_TX_BYTES].valid &&
+			    stats->sta_cntrs[W600_STA_CNTR_RX_BYTES].valid) {
+				const u8 *db = (const u8 *)stats->db;
+				u32 vals[W600_STA_CNTR_MAX] = { 0 };
+				bool have[W600_STA_CNTR_MAX] = { false };
+				unsigned int c;
+
+				for (c = 0; c < W600_STA_CNTR_MAX; c++)
+					have[c] = stat_read_sta_cntr(db, stats->db_size,
+								     &stats->sta_cntrs[c],
+								     sid, &vals[c]);
+
+				if (have[W600_STA_CNTR_TX_BYTES] && have[W600_STA_CNTR_RX_BYTES]) {
+					if (!sta->fw_cntrs_valid) {
+						for (c = 0; c < W600_STA_CNTR_MAX; c++)
+							sta->fw_prev[c] = vals[c];
+						sta->fw_tx_packets = vals[W600_STA_CNTR_TX_PACKETS];
+						sta->fw_tx_bytes = vals[W600_STA_CNTR_TX_BYTES];
+						sta->fw_rx_packets = vals[W600_STA_CNTR_RX_PACKETS];
+						sta->fw_rx_bytes = vals[W600_STA_CNTR_RX_BYTES];
+						sta->fw_tx_retries = vals[W600_STA_CNTR_TX_RETRIES];
+						sta->fw_tx_failed = vals[W600_STA_CNTR_TX_FAILED];
+						sta->fw_rx_dropped = vals[W600_STA_CNTR_RX_DROPPED];
+						sta->fw_cntrs_valid = true;
+					} else {
+						u32 d;
+
+						if (have[W600_STA_CNTR_TX_PACKETS]) {
+							d = vals[W600_STA_CNTR_TX_PACKETS] - sta->fw_prev[W600_STA_CNTR_TX_PACKETS];
+							sta->fw_prev[W600_STA_CNTR_TX_PACKETS] = vals[W600_STA_CNTR_TX_PACKETS];
+							sta->fw_tx_packets += d;
+						}
+						d = vals[W600_STA_CNTR_TX_BYTES] - sta->fw_prev[W600_STA_CNTR_TX_BYTES];
+						sta->fw_prev[W600_STA_CNTR_TX_BYTES] = vals[W600_STA_CNTR_TX_BYTES];
+						sta->fw_tx_bytes += d;
+
+						if (have[W600_STA_CNTR_RX_PACKETS]) {
+							d = vals[W600_STA_CNTR_RX_PACKETS] - sta->fw_prev[W600_STA_CNTR_RX_PACKETS];
+							sta->fw_prev[W600_STA_CNTR_RX_PACKETS] = vals[W600_STA_CNTR_RX_PACKETS];
+							sta->fw_rx_packets += d;
+						}
+						d = vals[W600_STA_CNTR_RX_BYTES] - sta->fw_prev[W600_STA_CNTR_RX_BYTES];
+						sta->fw_prev[W600_STA_CNTR_RX_BYTES] = vals[W600_STA_CNTR_RX_BYTES];
+						sta->fw_rx_bytes += d;
+
+						if (have[W600_STA_CNTR_TX_RETRIES]) {
+							d = vals[W600_STA_CNTR_TX_RETRIES] - sta->fw_prev[W600_STA_CNTR_TX_RETRIES];
+							sta->fw_prev[W600_STA_CNTR_TX_RETRIES] = vals[W600_STA_CNTR_TX_RETRIES];
+							sta->fw_tx_retries += d;
+						}
+						if (have[W600_STA_CNTR_TX_FAILED]) {
+							d = vals[W600_STA_CNTR_TX_FAILED] - sta->fw_prev[W600_STA_CNTR_TX_FAILED];
+							sta->fw_prev[W600_STA_CNTR_TX_FAILED] = vals[W600_STA_CNTR_TX_FAILED];
+							sta->fw_tx_failed += d;
+						}
+						if (have[W600_STA_CNTR_RX_DROPPED]) {
+							d = vals[W600_STA_CNTR_RX_DROPPED] - sta->fw_prev[W600_STA_CNTR_RX_DROPPED];
+							sta->fw_prev[W600_STA_CNTR_RX_DROPPED] = vals[W600_STA_CNTR_RX_DROPPED];
+							sta->fw_rx_dropped += d;
+						}
+					}
+				}
+			}
 			}
 		}
 	}
+
+	if (stats_locked)
+		mutex_unlock(&wave600_stats_lock);
 
 out:
 	atomic_set(&stats->telemetry_busy, 0);

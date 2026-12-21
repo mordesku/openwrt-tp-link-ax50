@@ -52,6 +52,15 @@ static struct wave600_station *wave600_add_sta_entry(struct wave600_vap *vap,
 		sta->last_rx = jiffies;
 		sta->last_fw_tsf = 0;
 		sta->last_fw_rx_time = 0;
+		sta->fw_cntrs_valid = false;
+		memset(sta->fw_prev, 0, sizeof(sta->fw_prev));
+		sta->fw_rx_bytes = 0;
+		sta->fw_tx_bytes = 0;
+		sta->fw_rx_packets = 0;
+		sta->fw_tx_packets = 0;
+		sta->fw_tx_retries = 0;
+		sta->fw_tx_failed = 0;
+		sta->fw_rx_dropped = 0;
 		return sta;
 	}
 
@@ -526,7 +535,9 @@ int wave600_cfg80211_get_station(struct wiphy *wiphy,
 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_INACTIVE_TIME) |
 			 BIT_ULL(NL80211_STA_INFO_CONNECTED_TIME) |
 			 BIT_ULL(NL80211_STA_INFO_RX_BYTES) |
+			 BIT_ULL(NL80211_STA_INFO_RX_BYTES64) |
 			 BIT_ULL(NL80211_STA_INFO_TX_BYTES) |
+			 BIT_ULL(NL80211_STA_INFO_TX_BYTES64) |
 			 BIT_ULL(NL80211_STA_INFO_RX_PACKETS) |
 			 BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
 
@@ -540,10 +551,25 @@ int wave600_cfg80211_get_station(struct wiphy *wiphy,
 		sinfo->signal_avg = sta->signal_avg;
 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL_AVG);
 	}
-	sinfo->rx_bytes = sta->rx_bytes;
-	sinfo->tx_bytes = sta->tx_bytes;
-	sinfo->rx_packets = sta->rx_packets;
-	sinfo->tx_packets = sta->tx_packets;
+	if (sta->fw_cntrs_valid) {
+		sinfo->rx_bytes = sta->fw_rx_bytes;
+		sinfo->tx_bytes = sta->fw_tx_bytes;
+		/* Gen6 HW RX_PP leaves MHI RX_COUNTERS_RD_COUNT == 0 under DC_MODE_0;
+		 * fall back to host-path rx_packets when FW reports 0. */
+		sinfo->rx_packets = sta->fw_rx_packets ? (u32)sta->fw_rx_packets : sta->rx_packets;
+		sinfo->tx_packets = (u32)sta->fw_tx_packets;
+		sinfo->tx_retries = sta->fw_tx_retries;
+		sinfo->tx_failed = sta->fw_tx_failed;
+		sinfo->rx_dropped_misc = sta->fw_rx_dropped;
+		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_RETRIES) |
+				 BIT_ULL(NL80211_STA_INFO_TX_FAILED) |
+				 BIT_ULL(NL80211_STA_INFO_RX_DROP_MISC);
+	} else {
+		sinfo->rx_bytes = sta->rx_bytes;
+		sinfo->tx_bytes = sta->tx_bytes;
+		sinfo->rx_packets = sta->rx_packets;
+		sinfo->tx_packets = sta->tx_packets;
+	}
 
 	/* Live TX Rate from firmware telemetry */
 	if (sta->tx_bitrate > 0) {

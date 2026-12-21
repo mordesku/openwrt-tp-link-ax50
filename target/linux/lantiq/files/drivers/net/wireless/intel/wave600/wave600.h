@@ -31,6 +31,25 @@ enum wave600_state {
 #define WAVE600_MAX_STATIONS		32
 #define WAVE600_MAX_VAPS_PER_RADIO	8
 
+/* Per-SID MHI firmware counters (vendor hw_mmb.c _hw_mhi_stats_sta_list) */
+enum wave600_sta_cntr_id {
+	W600_STA_CNTR_TX_PACKETS = 0,	/* BAA: MPDU_TRANSMITTED (25) */
+	W600_STA_CNTR_TX_BYTES,		/* BAA: MPDU_BYTE_TRANSMITTED (26) */
+	W600_STA_CNTR_RX_PACKETS,	/* RX: RD_COUNT (0) */
+	W600_STA_CNTR_RX_BYTES,		/* HOSTIF: RX_OUT_STA_NUM_OF_BYTES (16) */
+	W600_STA_CNTR_TX_RETRIES,	/* PCT: PCT_STATISTICS_RETRY_COUNT (0) */
+	W600_STA_CNTR_TX_FAILED,	/* PCT: PCT_STATISTICS_RETRY_EXHAUSTED_COUNT (2) */
+	W600_STA_CNTR_RX_DROPPED,	/* RX: RX_COUNTERS_SW_UPDATE_DROP (9) */
+	W600_STA_CNTR_MAX,
+};
+
+struct wave600_sta_cntr_off {
+	bool valid;
+	u16 start_offset;
+	u16 stride;
+	u16 dim1;
+};
+
 struct wave600_station {
 	u8 mac[ETH_ALEN] __aligned(2);
 	u16 sid;
@@ -50,11 +69,22 @@ struct wave600_station {
 	u8 nss;
 	u8 bw;
 
-	/* Per-station counters */
+	/* Per-station counters (host path fallback) */
 	u64 rx_bytes;
 	u64 tx_bytes;
 	u32 rx_packets;
 	u32 tx_packets;
+
+	/* Firmware MHI per-SID counters (include DC_MODE_0 offloaded traffic) */
+	bool fw_cntrs_valid;
+	u32 fw_prev[W600_STA_CNTR_MAX];
+	u64 fw_rx_bytes;
+	u64 fw_tx_bytes;
+	u64 fw_rx_packets;
+	u64 fw_tx_packets;
+	u32 fw_tx_retries;
+	u32 fw_tx_failed;
+	u32 fw_rx_dropped;
 
 	/* Dynamic rate tracking */
 	u32 tx_bitrate;		/* in 100 kbps units (e.g. 12010 = 1201.0 Mbps) */
@@ -101,6 +131,7 @@ struct wave600_stats {
 	int la_mcs_off;
 	int la_nss_off;
 	int la_scp_off;
+	struct wave600_sta_cntr_off sta_cntrs[W600_STA_CNTR_MAX];
 	atomic_t telemetry_busy;
 	unsigned long last_telemetry_jiffies;
 };
