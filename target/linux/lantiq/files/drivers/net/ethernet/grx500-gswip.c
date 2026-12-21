@@ -27,6 +27,7 @@
 #define GRX500_PMAC_TBL_CTRL		0xd46
 #define GRX500_PMAC_TBL_BUSY		BIT(15)
 #define GRX500_PMAC_TBL_WRITE		BIT(5)
+#define GRX500_PMAC_BPMAP		0
 #define GRX500_PMAC_IGCFG		1
 #define GRX500_PMAC_EGCFG		2
 #define GRX500_PMAC_CTRL2		0xd05
@@ -34,6 +35,7 @@
 
 #define GRX500_FDMA_PASR		0xa47
 #define GRX500_FDMA_PCTRL		0xa80
+#define GRX500_SDMA_FCTHR1		0xb41
 #define GRX500_SDMA_PCTRL		0xbc0
 #define GRX500_SDMA_PCTRL_FCSIGN	5
 
@@ -91,7 +93,12 @@
 #define GRX500_BM_RAM_ADDR		0x044
 #define GRX500_BM_RAM_CTRL		0x045
 #define GRX500_BM_RAM_BUSY		BIT(15)
+#define GRX500_BM_RAM_WRITE		BIT(5)
+#define GRX500_BM_RAM_TBL_QMAP		0x0e
+#define GRX500_BM_RAM_TBL_REDIR		0x18
 #define GRX500_BM_QUEUE_GCTRL		0x04a
+#define GRX500_BM_WRED_GTH_0		0x04f
+#define GRX500_BM_WRED_GTH_1		0x050
 
 static DEFINE_MUTEX(grx500_gswip_bm_lock);
 static DEFINE_MUTEX(grx500_gswip_pce_lock);
@@ -728,6 +735,129 @@ int grx500_gswip_configure_wlan_port(struct mii_bus *bus, u8 port_id,
 	return 0;
 }
 EXPORT_SYMBOL_GPL(grx500_gswip_configure_wlan_port);
+
+int grx500_gswip_set_queue_port(struct mii_bus *bus, bool right, u8 port,
+				u8 tc, u8 queue, u8 redirect_port,
+				bool redirect_bypass)
+{
+	struct grx500_gswip_pce_entry entry = {
+		.table = GRX500_PCE_TBL_QUEUE_MAP,
+		.index = ((port & 0xf) << 4) | (tc & 0xf) |
+			 (redirect_bypass ? BIT(8) : 0),
+		.val = { queue & 0x1f },
+	};
+	void __iomem *base;
+	u32 eport, ctrl;
+	int ret;
+
+	if (!grx500_gswip_bus_valid(bus, right) ||
+	    port > (right ? 15 : 5) || tc > 15 || queue > 31 ||
+	    redirect_port > (right ? 15 : 5))
+		return -EINVAL;
+	base = bus->priv;
+
+	ret = grx500_gswip_pce_write(bus, right, &entry);
+	if (ret)
+		return ret;
+
+	eport = ((u32)(port & 0xf) << 8) |
+		(redirect_port & 0x7) |
+		(((redirect_port >> 3) & 0x1) << 4);
+
+	mutex_lock(&grx500_gswip_bm_lock);
+	ret = read_poll_timeout(grx500_gswip_read, ctrl,
+				!(ctrl & GRX500_BM_RAM_BUSY), 1, 1000,
+				false, base, GRX500_BM_RAM_CTRL);
+	if (ret)
+		goto out;
+	grx500_gswip_write(base, GRX500_BM_RAM_VAL0, eport);
+	grx500_gswip_write(base, GRX500_BM_RAM_ADDR, queue & 0x1f);
+	grx500_gswip_write(base, GRX500_BM_RAM_CTRL,
+			   GRX500_BM_RAM_BUSY | GRX500_BM_RAM_WRITE |
+			   GRX500_BM_RAM_TBL_QMAP);
+	ret = read_poll_timeout(grx500_gswip_read, ctrl,
+				!(ctrl & GRX500_BM_RAM_BUSY), 1, 1000,
+				false, base, GRX500_BM_RAM_CTRL);
+out:
+	mutex_unlock(&grx500_gswip_bm_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(grx500_gswip_set_queue_port);
+
+int grx500_gswip_set_pmac_bm(struct mii_bus *bus, bool right, u8 tx_dma_ch,
+			     u16 rx_port_mask, u32 tx_q_mask)
+{
+	u16 value[5] = {
+		rx_port_mask,
+		tx_q_mask & 0xffff,
+		(tx_q_mask >> 16) & 0xffff,
+		0,
+		0,
+	};
+
+	if (!grx500_gswip_bus_valid(bus, right) || tx_dma_ch > 15)
+		return -EINVAL;
+
+	return grx500_gswip_pmac_table_write(bus->priv, tx_dma_ch,
+					     GRX500_PMAC_BPMAP, value);
+}
+EXPORT_SYMBOL_GPL(grx500_gswip_set_pmac_bm);
+
+int grx500_gswip_get_rmon_redirect(struct mii_bus *bus, u32 cnt[4])
+{
+	static const u8 indices[4] = { 0, 1, 4, 5 };
+	void __iomem *base;
+	u32 ctrl;
+	int i, ret = 0;
+
+	if (!grx500_gswip_bus_valid(bus, true) || !cnt)
+		return -EINVAL;
+	base = bus->priv;
+
+	mutex_lock(&grx500_gswip_bm_lock);
+	for (i = 0; i < 4; i++) {
+		ret = read_poll_timeout(grx500_gswip_read, ctrl,
+					!(ctrl & GRX500_BM_RAM_BUSY), 1, 1000,
+					false, base, GRX500_BM_RAM_CTRL);
+		if (ret)
+			break;
+		grx500_gswip_write(base, GRX500_BM_RAM_ADDR, indices[i]);
+		grx500_gswip_write(base, GRX500_BM_RAM_CTRL,
+				   GRX500_BM_RAM_BUSY | GRX500_BM_RAM_TBL_REDIR);
+		ret = read_poll_timeout(grx500_gswip_read, ctrl,
+					!(ctrl & GRX500_BM_RAM_BUSY), 1, 1000,
+					false, base, GRX500_BM_RAM_CTRL);
+		if (ret)
+			break;
+		cnt[i] = (grx500_gswip_read(base, GRX500_BM_RAM_VAL1) << 16) |
+			 grx500_gswip_read(base, GRX500_BM_RAM_VAL0);
+	}
+	mutex_unlock(&grx500_gswip_bm_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(grx500_gswip_get_rmon_redirect);
+
+int grx500_gswip_get_bm_sdma_diag(struct mii_bus *bus, bool right, u32 diag[10])
+{
+	void __iomem *base;
+
+	if (!grx500_gswip_bus_valid(bus, right) || !diag)
+		return -EINVAL;
+	base = bus->priv;
+
+	diag[0] = grx500_gswip_read(base, GRX500_BM_QUEUE_GCTRL) & 0xffff;
+	diag[1] = grx500_gswip_read(base, GRX500_BM_WRED_GTH_0) & 0xffff;
+	diag[2] = grx500_gswip_read(base, GRX500_BM_WRED_GTH_1) & 0xffff;
+	diag[3] = grx500_gswip_read(base, GRX500_SDMA_FCTHR1 + 0) & 0xffff;
+	diag[4] = grx500_gswip_read(base, GRX500_SDMA_FCTHR1 + 1) & 0xffff;
+	diag[5] = grx500_gswip_read(base, GRX500_SDMA_FCTHR1 + 2) & 0xffff;
+	diag[6] = grx500_gswip_read(base, GRX500_SDMA_FCTHR1 + 3) & 0xffff;
+	diag[7] = grx500_gswip_read(base, GRX500_SDMA_PCTRL + 6 * 0) & 0xffff;
+	diag[8] = grx500_gswip_read(base, GRX500_SDMA_PCTRL + 6 * (right ? 9 : 2)) & 0xffff;
+	diag[9] = grx500_gswip_read(base, GRX500_SDMA_PCTRL + 6 * (right ? 15 : 5)) & 0xffff;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(grx500_gswip_get_bm_sdma_diag);
 
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("GRX500 GSWIP 3.0 switch fabric helpers");

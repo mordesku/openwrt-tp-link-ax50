@@ -874,57 +874,6 @@ int wave600_dma_mgmt_tx_eapol(struct wave600_vap *vap, const u8 *buf, size_t len
 	return 0;
 }
 
-static int wave600_dma_rx_dc_mode0(struct wave600_dma *dma, int budget)
-{
-	struct wave600_dev *wdev = dma->wdev;
-	struct grx500_dcdp_port *port = wdev->dcdp_port;
-	void __iomem *descs;
-	int processed = 0;
-	u32 recycled = 0;
-
-	if (!port || !port->active || !port->rx_out.virt)
-		return 0;
-
-	/*
-	 * Hardware DMA1-TX mode: WAV654 writes rx_out descriptors directly
-	 * into the DMA1-TX channel ring, which feeds CBM -> GSWIP-R PAE.
-	 * port->rx_out.virt is uncached (ioremap) so we can read/clear
-	 * individual 16-byte descriptors without 32-byte cache-line collisions.
-	 * Reclaim descriptors already consumed by DMA1-TX (dw3 OWN bit
-	 * cleared to 0, dw3 != 0) and return the count to rx_ring.in_cntr.
-	 */
-	descs = (void __iomem *)port->rx_out.virt;
-	while (processed < budget) {
-		u32 idx = dma->dc_rx_read;
-		void __iomem *d = descs + idx * 16;
-		u32 dw2 = __raw_readl(d + 8);
-
-		if ((dw2 & BIT(31)) || !dw2)
-			break;
-
-		__raw_writel(0, d + 8);
-		__raw_writel(0, d + 12);
-
-		dma->dc_rx_read = (idx + 1) % port->rx_out.entries;
-		recycled++;
-		processed++;
-	}
-
-	if (recycled > 0 && dma->rx.in_cntr) {
-		wmb();
-		__raw_writel(recycled, dma->rx.in_cntr);
-		mmiowb();
-	}
-
-	if (processed > 0) {
-		u32 hds = ring_hds_to_process(&dma->rx);
-
-		if (hds > 0)
-			ring_clear_interrupt(&dma->rx, min_t(u32, processed, hds));
-	}
-	return processed;
-}
-
 static int wave600_dma_poll(struct napi_struct *napi, int budget)
 {
 	struct wave600_dma *dma = container_of(napi, struct wave600_dma, napi);
@@ -938,8 +887,13 @@ static int wave600_dma_poll(struct napi_struct *napi, int budget)
 		wave600_dma_tx_clean(dma, WAVE600_DMA_RING_SIZE);
 	wave600_dma_mgmt_tx_clean(dma, WAVE600_DMA_MGMT_RING_SIZE);
 	wave600_dma_mgmt_rx(dma, WAVE600_DMA_MGMT_RING_SIZE);
+	/*
+	 * In DC_MODE_0 (vendor dc_mode0_xrx500.c), DMA1TX ch 7 and HW UMT0
+	 * MSG0 own rx_out -> rx_ring.in_cntr completely in silicon; the CPU
+	 * never reads or clears rx_out descriptors during normal traffic.
+	 */
 	if (dc_mode)
-		work = wave600_dma_rx_dc_mode0(dma, budget);
+		work = 0;
 	else
 		work = wave600_dma_rx(dma, budget);
 
@@ -992,16 +946,6 @@ static int wave600_dma_poll(struct napi_struct *napi, int budget)
 			wave600_write32(wdev, WAVE600_MAC_GEN_HOST_IRQ_MASK,
 					mask);
 			mmiowb();
-
-			if (dc_mode && wdev->dcdp_port->rx_out.virt) {
-				void __iomem *ro = (void __iomem *)wdev->dcdp_port->rx_out.virt;
-				u32 dw2;
-
-				ltq_dma_chan_irq_enable(wdev->dcdp_port->dma_ch);
-				dw2 = __raw_readl(ro + dma->dc_rx_read * 16 + 8);
-				if (dw2 && !(dw2 & BIT(31)))
-					napi_schedule(&dma->napi);
-			}
 		}
 	}
 
@@ -1735,9 +1679,14 @@ int wave600_dma_init(struct wave600_dev *wdev)
 		goto err_pool;
 	}
 
-	if (!wdev->aux && wdev->bar0_phys && wdev->chi.basic.tx_ring.in_counter_addr) {
+	/*
+	 * Vendor hw_mmb.c:7586 + dc_mode0_xrx500.c:997: UMT destination base is
+	 * rx_ring.in_counter_addr (MSG0, DMA1TX ch 7 HW completions); tx_ring's
+	 * in_counter_addr sits immediately at +4 (MSG1, SW UMT DQM4 DQPC).
+	 */
+	if (!wdev->aux && wdev->bar0_phys && wdev->chi.basic.rx_ring.in_counter_addr) {
 		u32 umt_dst = (u32)(wdev->bar0_phys +
-				    wdev->chi.basic.tx_ring.in_counter_addr);
+				    wdev->chi.basic.rx_ring.in_counter_addr);
 		int i;
 
 		for (i = 0; i < 2; i++) {
@@ -1856,18 +1805,6 @@ void wave600_dma_attach(struct wave600_dev *wdev)
 	}
 }
 
-static irqreturn_t wave600_dcdp_dma_irq(int irq, void *dev_id)
-{
-	struct wave600_dev *wdev = dev_id;
-	struct wave600_dma *dma = &wdev->dma;
-
-	if (wdev->dcdp_port && wdev->dcdp_port->active)
-		ltq_dma_chan_irq_disable(wdev->dcdp_port->dma_ch);
-	if (dma->data_path_ready && dma->napi_added)
-		napi_schedule(&dma->napi);
-	return IRQ_HANDLED;
-}
-
 void wave600_dma_enable_napi(struct wave600_dev *wdev)
 {
 	struct wave600_dma *dma = &wdev->dma;
@@ -1877,12 +1814,6 @@ void wave600_dma_enable_napi(struct wave600_dev *wdev)
 	netif_napi_add(&dma->napi_dev, &dma->napi, wave600_dma_poll);
 	napi_enable(&dma->napi);
 	dma->napi_added = true;
-	if (wdev->dcdp_port && wdev->dcdp_port->active) {
-		if (ltq_dma_chan_irq_callback_cfg(wdev->dcdp_port->dma_ch,
-						  wave600_dcdp_dma_irq,
-						  wdev) == 0)
-			ltq_dma_chan_irq_enable(wdev->dcdp_port->dma_ch);
-	}
 }
 
 void wave600_dma_stop_netdev(struct wave600_dev *wdev)
@@ -1890,8 +1821,6 @@ void wave600_dma_stop_netdev(struct wave600_dev *wdev)
 	struct wave600_dma *dma = &wdev->dma;
 	int i;
 
-	if (wdev->dcdp_port && wdev->dcdp_port->active)
-		ltq_dma_chan_irq_disable(wdev->dcdp_port->dma_ch);
 	if (dma->napi_added) {
 		dma->napi_added = false;
 		napi_disable(&dma->napi);

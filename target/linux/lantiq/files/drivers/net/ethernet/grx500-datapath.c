@@ -291,6 +291,8 @@ struct grx500_datapath {
 	int irq[GRX500_CBM_IRQS];
 	struct grx500_eqm_route lan_eqm[GRX500_LAN_EQM_ROUTES];
 	struct grx500_eqm_route gswr_eqm;
+	struct grx500_eqm_route gswr_wan_eqm;
+	bool has_gswr_wan_eqm;
 	struct grx500_dqm_route lan_dqm[GRX500_LAN_DQM_ROUTES];
 	struct grx500_dqm_route wan_dqm;
 	u32 cpu_dqm_port;
@@ -399,7 +401,43 @@ static int __maybe_unused grx500_cbm_prepare_switches(struct grx500_datapath *dp
 	ret = grx500_gswip_prepare_pmac(dp->gswip[0], false);
 	if (ret)
 		return ret;
-	return grx500_gswip_prepare_pmac(dp->gswip[1], true);
+	ret = grx500_gswip_prepare_pmac(dp->gswip[1], true);
+	if (ret)
+		return ret;
+	if (dp->has_gswr_wan_eqm) {
+		u8 tc;
+
+		/* Mirror vendor tmu_hal_qos_init_cfg() GSWIP-R port 15
+		 * redirection: first-pass PAE egress (bypass=0) redirects to
+		 * PMAC port 0 -> DMA1RX ch 5 -> EQM8 -> CBM DDR pool -> TMU
+		 * q28 -> DQM19 -> DMA1TX ch 15, whose PMAC redirect bit sets
+		 * bypass=1 and egresses out physical WAN port 15 via q31.
+		 */
+		for (tc = 0; tc < 16; tc++) {
+			ret = grx500_gswip_set_queue_port(dp->gswip[1], true,
+							  GRX500_WAN_ENDPOINT,
+							  tc, 31,
+							  GRX500_WAN_ENDPOINT,
+							  true);
+			if (ret)
+				return ret;
+			ret = grx500_gswip_set_queue_port(dp->gswip[1], true,
+							  GRX500_WAN_ENDPOINT,
+							  tc, 30, 0, false);
+			if (ret)
+				return ret;
+		}
+		/* Mirror vendor ltq_tmu_hal.c GSW_PMAC_BM_CFG_SET for DMA1TX
+		 * ch 15: backpressure DMA1TX ch 15 / DQM19 / TMU q28 when
+		 * GSWIP-R queue 31 (physical WAN egress) fills up.
+		 */
+		ret = grx500_gswip_set_pmac_bm(dp->gswip[1], true,
+					       dp->wan_dqm.dma_channel,
+					       0, BIT(31));
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 static void grx500_cbm_release_dma(struct grx500_datapath *dp)
@@ -910,10 +948,21 @@ static int grx500_tmu_setup_flat_path(struct grx500_datapath *dp,
 	const u32 scheduler_input[] = {
 		BIT(31) | queue, 255, 0, 0,
 	};
-	const u32 threshold[] = {
+	static const u32 default_threshold[] = {
 		BIT(31) | 0x00011320, 0x00120012,
 		0x00240024, 0x0fff0fff, 0x00000004,
 	};
+	/* Unassigned-color frames arriving via EQM8/PMAC hit QTTH0 (units of 8
+	 * CBM buffers). The 0x0004 default (32 buffers) triggers EQM8 DISC_REASON5
+	 * under 802.11ax A-MPDU bursts; give WAN queue 28 1024 buffers (0x0080)
+	 * while staying well below the 2304-buffer port EPTT (0x0120).
+	 */
+	static const u32 wan_threshold[] = {
+		BIT(31) | 0x00011320, 0x00400040,
+		0x00800080, 0x0fff0fff, 0x00800080,
+	};
+	const u32 *threshold = (queue == dp->wan_dqm.tmu_queue) ?
+			       wan_threshold : default_threshold;
 	int ret;
 
 	ret = grx500_tmu_table_write_words(dp, GRX500_TMU_SBOTR,
@@ -955,7 +1004,7 @@ static int grx500_tmu_setup_flat_path(struct grx500_datapath *dp,
 					   GRX500_TMU_QMTC_QTW,
 					   GRX500_TMU_QMTC_QTV,
 					   queue, threshold,
-					   ARRAY_SIZE(threshold));
+					   ARRAY_SIZE(default_threshold));
 	if (ret)
 		return ret;
 
@@ -1322,6 +1371,11 @@ static int grx500_cbm_prepare_port_descriptors(struct grx500_datapath *dp)
 	ret = grx500_cbm_prepare_eqm_descriptors(dp, &dp->gswr_eqm);
 	if (ret)
 		return ret;
+	if (dp->has_gswr_wan_eqm) {
+		ret = grx500_cbm_prepare_eqm_descriptors(dp, &dp->gswr_wan_eqm);
+		if (ret)
+			return ret;
+	}
 	for (p = 0; p < GRX500_PORTS; p++) {
 		bool is_wan;
 		const struct grx500_dqm_route *dqm = grx500_tx_route(dp, p, &is_wan);
@@ -1352,6 +1406,13 @@ static int grx500_cbm_start_port_dma(struct grx500_datapath *dp)
 			base + (dp->gswr_eqm.port - 5) * 0x1000);
 	if (ret)
 		return ret;
+	if (dp->has_gswr_wan_eqm) {
+		ret = grx500_cbm_request_dma_channel(dp, DMA1RX,
+				dp->gswr_wan_eqm.dma_channel,
+				base + (dp->gswr_wan_eqm.port - 5) * 0x1000);
+		if (ret)
+			return ret;
+	}
 	ret = grx500_cbm_request_dma_channel(dp, DMA2RX, dp->lan_eqm[0].dma_channel,
 			base + (dp->lan_eqm[0].port - 5) * 0x1000);
 	if (ret)
@@ -1712,7 +1773,8 @@ static int grx500_start(struct grx500_datapath *dp)
 	if (ret)
 		goto err_ports;
 	dp->started = true;
-	dev_info(dp->dev, "AX50 shared CBM/TMU active: LAN DMA2TX2-5, WAN DMA1TX15; DMA1RX0 EQM7 CPU RX\n");
+	dev_info(dp->dev, "AX50 shared CBM/TMU active: LAN DMA2TX2-5, WAN DMA1TX15; DMA1RX0 EQM7 CPU RX%s\n",
+		 dp->has_gswr_wan_eqm ? ", DMA1RX5 EQM8 WAN redirect" : "");
 	return 0;
 
 err_ports:
@@ -2369,6 +2431,23 @@ static int grx500_read_lan_routes(struct platform_device *pdev,
 	    dp->gswr_eqm.descriptors != 2)
 		return dev_err_probe(&pdev->dev, -EINVAL,
 				     "GSWIP-R CBM enqueue route is invalid\n");
+	if (of_property_present(np, "lantiq,gswr-wan-eqm-route")) {
+		if (of_property_count_u32_elems(np, "lantiq,gswr-wan-eqm-route") != 5)
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "GSWIP-R WAN CBM enqueue route has wrong tuple count\n");
+		ret = of_property_read_u32_array(np, "lantiq,gswr-wan-eqm-route",
+						 (u32 *)&dp->gswr_wan_eqm, 5);
+		if (ret)
+			return ret;
+		if (dp->gswr_wan_eqm.port != 8 ||
+		    dp->gswr_wan_eqm.dma_controller != 1 ||
+		    dp->gswr_wan_eqm.dma_channel != 5 ||
+		    dp->gswr_wan_eqm.jumbo != 0 ||
+		    dp->gswr_wan_eqm.descriptors != 2)
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "GSWIP-R WAN CBM enqueue route is invalid\n");
+		dp->has_gswr_wan_eqm = true;
+	}
 	ret = of_property_read_u32_array(np, "lantiq,wan-dqm-route",
 					 (u32 *)&dp->wan_dqm, 5);
 	if (ret)
@@ -2469,7 +2548,7 @@ static ssize_t status_show(struct device *dev,
 {
 	struct grx500_datapath *dp = dev_get_drvdata(dev);
 	u32 tmu, cbm, eqm, dqm, igp0, egp2, eqm_pocc, ls_status, ls_irq;
-	u32 eqm_packets, q20_enq, q20_deq, q35_enq, q35_deq, q36_enq, q36_deq;
+	u32 eqm_packets, q20_enq, q20_deq, q28_enq, q28_deq, q35_enq, q35_deq, q36_enq, q36_deq;
 	u32 desc0, desc1, desc2, desc3;
 	u32 umt_regs[8];
 	size_t len;
@@ -2488,6 +2567,8 @@ static ssize_t status_show(struct device *dev,
 	eqm_packets = __raw_readl(dp->base[GRX500_EQM] + GRX500_EQM_CPU_EQPC);
 	q20_enq = __raw_readl(dp->base[GRX500_QEQCNT] + 20 * sizeof(u32));
 	q20_deq = __raw_readl(dp->base[GRX500_QDQCNT] + 20 * sizeof(u32));
+	q28_enq = __raw_readl(dp->base[GRX500_QEQCNT] + 28 * sizeof(u32));
+	q28_deq = __raw_readl(dp->base[GRX500_QDQCNT] + 28 * sizeof(u32));
 	q35_enq = __raw_readl(dp->base[GRX500_QEQCNT] + 35 * sizeof(u32));
 	q35_deq = __raw_readl(dp->base[GRX500_QDQCNT] + 35 * sizeof(u32));
 	q36_enq = __raw_readl(dp->base[GRX500_QEQCNT] + 36 * sizeof(u32));
@@ -2513,7 +2594,7 @@ static ssize_t status_show(struct device *dev,
 		"dqm_ctrl=%08x enabled=%u\n"
 		"cpu_igp0_cfg=%08x cpu_egp2_cfg=%08x\n"
 		"eqm_cpu_pocc=%08x ls_port_status=%08x ls_irq_status=%08x\n"
-		"eqm_cpu_enqueued=%u q20_enq=%u q20_deq=%u q35_enq=%u q35_deq=%u q36_enq=%u q36_deq=%u\n"
+		"eqm_cpu_enqueued=%u q20_enq=%u q20_deq=%u q28_enq=%u q28_deq=%u q35_enq=%u q35_deq=%u q36_enq=%u q36_deq=%u\n"
 		"eqm_last_desc=%08x:%08x:%08x:%08x\n"
 		"p2p_dma2rx_to_dma1tx=0-3 ready=%d/4\n"
 		"std_pool=%pa jumbo_pool=%pa cpu_dqm=%u:%u\n"
@@ -2525,7 +2606,8 @@ static ssize_t status_show(struct device *dev,
 		tmu, !!(tmu & 1), cbm, !!(cbm & 1),
 		eqm, !!(eqm & 1), dqm, !!(dqm & 1), igp0, egp2,
 		eqm_pocc, ls_status, ls_irq,
-		eqm_packets, q20_enq, q20_deq, q35_enq, q35_deq, q36_enq, q36_deq,
+		eqm_packets, q20_enq, q20_deq, q28_enq, q28_deq,
+		q35_enq, q35_deq, q36_enq, q36_deq,
 		desc0, desc1, desc2, desc3, p2p_ready,
 		&dp->pool_phys[GRX500_STANDARD_POOL],
 		&dp->pool_phys[GRX500_JUMBO_POOL],
@@ -2596,8 +2678,10 @@ static ssize_t status_show(struct device *dev,
 	/* Live MMIO samples, not atomic descriptor snapshots. EQM7 activity
 	 * separates a blocked GSWIP-R sink from later QIDT/Load Spreader faults.
 	 */
-	for (i = 0; i < 2; i++) {
-		const struct grx500_eqm_route *r = i ? &dp->gswr_eqm : &dp->lan_eqm[0];
+	for (i = 0; i < (dp->has_gswr_wan_eqm ? 3 : 2); i++) {
+		const struct grx500_eqm_route *r = i == 0 ? &dp->lan_eqm[0] :
+						   i == 1 ? &dp->gswr_eqm :
+							    &dp->gswr_wan_eqm;
 		void __iomem *cfg = dp->base[GRX500_EQM] + GRX500_EQM_DMA_CFG +
 				   (r->port - 5) * 0x1000;
 		void __iomem *ring = dp->base[GRX500_DMA_DESC] +
@@ -2608,13 +2692,15 @@ static ssize_t status_show(struct device *dev,
 			"eqm%u_dma%urx%u cfg=%08x pocc=%08x enqueued=%u\n",
 			r->port, r->dma_controller, r->dma_channel,
 			__raw_readl(cfg), __raw_readl(cfg + 8), __raw_readl(cfg + 12));
-		for (d = 0; d < r->descriptors; d++)
-			len += sysfs_emit_at(buf, len,
-				"eqm%u_desc%d_live=%08x:%08x:%08x:%08x\n",
-				r->port, d, __raw_readl(ring + d * 16),
-				__raw_readl(ring + d * 16 + 4),
-				__raw_readl(ring + d * 16 + 8),
-				__raw_readl(ring + d * 16 + 12));
+		if (i < 2) {
+			for (d = 0; d < r->descriptors; d++)
+				len += sysfs_emit_at(buf, len,
+					"eqm%u_desc%d_live=%08x:%08x:%08x:%08x\n",
+					r->port, d, __raw_readl(ring + d * 16),
+					__raw_readl(ring + d * 16 + 4),
+					__raw_readl(ring + d * 16 + 8),
+					__raw_readl(ring + d * 16 + 12));
+		}
 	}
 	len += sysfs_emit_at(buf, len,
 		"rx_bad_descriptor=%u\n"
@@ -2650,9 +2736,11 @@ static ssize_t status_show(struct device *dev,
 				cctrl, cdba, cdptnrd, cis, cie);
 	}
 	if (dp->gswip[1]) {
-		u8 p;
+		static const u8 rmon_ports[] = { 0, 8, 9, 15 };
+		u32 diag[10] = {};
 
-		for (p = 0; p <= 9; p = (p == 0) ? 8 : p + 1) {
+		for (i = 0; i < ARRAY_SIZE(rmon_ports); i++) {
+			u8 p = rmon_ports[i];
 			u64 st[GRX500_GSWIP_RMON_STATS] = {};
 
 			if (grx500_gswip_get_rmon_stats(dp->gswip[1], true, p, st) == 0)
@@ -2660,6 +2748,19 @@ static ssize_t status_show(struct device *dev,
 					"gswipr_p%u rx_u=%llu rx_b=%llu rx_tdrop=%llu rx_fdrop=%llu rx_crc=%llu tx_u=%llu tx_b=%llu tx_drop=%llu\n",
 					p, st[3], st[1], st[5], st[6], st[7],
 					st[2], st[0], st[4]);
+		}
+		if (grx500_gswip_get_bm_sdma_diag(dp->gswip[1], true, diag) == 0)
+			len += sysfs_emit_at(buf, len,
+				"gswipr_bm_sdma gctrl=%04x gth=%04x/%04x fcthr=%04x/%04x/%04x/%04x pctrl0/9/15=%04x/%04x/%04x\n",
+				diag[0], diag[1], diag[2], diag[3], diag[4],
+				diag[5], diag[6], diag[7], diag[8], diag[9]);
+		{
+			u32 redir[4] = {};
+
+			if (grx500_gswip_get_rmon_redirect(dp->gswip[1], redir) == 0)
+				len += sysfs_emit_at(buf, len,
+					"gswipr_redir rx=%u rx_drop=%u tx=%u tx_drop=%u\n",
+					redir[0], redir[1], redir[2], redir[3]);
 		}
 	}
 	return len;
@@ -2692,9 +2793,17 @@ static void grx500_dcdp_set_cbm_wlan_ep(struct grx500_datapath *dp,
 		return;
 	}
 
+	/*
+	 * Vendor CONFIG_LTQ_UMT_SW_MODE (cbm.c:2939-2943): keep hardware
+	 * CBM_CTRL[23:4] cleared to 0 so CBM DQM4 does not generate hardware
+	 * UMT MSG1 triggers while SW UMT owns MSG1 (DQM4 DQPC -> dst + 4)
+	 * and HW UMT owns MSG0 (DMA1TX ch 7 -> dst + 0).
+	 */
 	val = __raw_readl(dp->base[GRX500_CBM] + GRX500_CBM_CTRL);
-	val = (val & ~mask) | ((ep_id << shift) & mask);
+	val &= ~mask;
 	__raw_writel(val, dp->base[GRX500_CBM] + GRX500_CBM_CTRL);
+	(void)ep_id;
+	(void)shift;
 }
 
 static void grx500_dcdp_set_qidt_ep(struct grx500_datapath *dp,
@@ -2918,7 +3027,8 @@ int grx500_dcdp_register_radio(u32 ep_id, struct net_device *dev,
 	ret = grx500_umt_enable(port->umt_id, ep_id, true);
 	if (ret)
 		goto err_free_rx;
-	ret = ltq_dma_chan_open(port->dma_ch);
+	/* Vendor dc_mode0_xrx500.c:1597: enable DMA1TX ch 7 without CPU IRQ (HW UMT MSG0 owns rx_in). */
+	ret = ltq_dma_chan_on(port->dma_ch);
 	if (ret)
 		goto err_free_rx;
 	port->dma_ch_open = true;
@@ -3045,21 +3155,21 @@ int grx500_dcdp_reset_port(struct grx500_dcdp_port *port)
 
 	grx500_dcdp_reset_dqm_cpu_port(dp, port->tmu_port);
 
+	ret = grx500_umt_enable(port->umt_id, port->ep_id, true);
+	if (ret)
+		dev_err(dp->dev, "DCDP reset: umt_enable failed: %d\n", ret);
+
 	if (port->dma_ch_open) {
-		ret = ltq_dma_chan_open(port->dma_ch);
+		ret = ltq_dma_chan_on(port->dma_ch);
 		if (ret) {
 			dev_err(dp->dev,
-				"DCDP reset: ltq_dma_chan_open(ch=%u) failed: %d\n",
+				"DCDP reset: ltq_dma_chan_on(ch=%u) failed: %d\n",
 				port->dma_ch, ret);
 			port->dma_ch_open = false;
 			mutex_unlock(&dp->dcdp_lock);
 			return ret;
 		}
 	}
-
-	ret = grx500_umt_enable(port->umt_id, port->ep_id, true);
-	if (ret)
-		dev_err(dp->dev, "DCDP reset: umt_enable failed: %d\n", ret);
 
 	mutex_unlock(&dp->dcdp_lock);
 	return ret;

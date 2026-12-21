@@ -56,6 +56,7 @@ struct grx500_umt_port {
 	u32 dma_cid;
 	u32 dst_phys;
 	u32 period_us;
+	enum grx500_umt_mode umt_mode;
 	bool enabled;
 	void __iomem *dqpc_reg;
 	void __iomem *dst_iomem;
@@ -265,6 +266,17 @@ void grx500_umt_sw_set_dqpc(u32 umt_id, void __iomem *dqpc_reg)
 }
 EXPORT_SYMBOL_GPL(grx500_umt_sw_set_dqpc);
 
+static void grx500_umt_hw_reset_cnt(struct grx500_umt_ctx *ctx, u32 id,
+				    enum grx500_umt_mode mode)
+{
+	/* Toggle mode while disabled to reset internal UMT counter (vendor umt_reset_umt). */
+	grx500_umt_hw_enable(ctx, id, false);
+	grx500_umt_hw_set_mode(ctx, id,
+			       mode == GRX500_UMT_SELFCNT_MODE ?
+			       GRX500_UMT_USER_MODE : GRX500_UMT_SELFCNT_MODE);
+	grx500_umt_hw_set_mode(ctx, id, mode);
+}
+
 int grx500_umt_set_mode(u32 umt_id, u32 ep_id, enum grx500_umt_mode umt_mode,
 			enum grx500_umt_msg_mode msg_mode, u32 phy_dst,
 			u32 period_us, bool enable)
@@ -273,7 +285,12 @@ int grx500_umt_set_mode(u32 umt_id, u32 ep_id, enum grx500_umt_mode umt_mode,
 	struct grx500_umt_port *port;
 	void __iomem *old_iomem = NULL;
 	void __iomem *new_iomem = NULL;
-	u32 pa = phy_dst;
+	/*
+	 * Vendor CONFIG_LTQ_UMT_SW_MODE hybrid layout (ltq_umt_expand.c:330-340, 1151):
+	 *   - phy_dst + 0: HW UMT MSG0 (DMA1TX ch 7 -> rx_ring.in_counter_addr)
+	 *   - phy_dst + 4: SW UMT MSG1 (CBM DQM4 DQPC -> tx_ring.in_counter_addr)
+	 */
+	u32 sw_pa = phy_dst + 4;
 	unsigned long flags;
 
 	if (!ctx)
@@ -285,8 +302,8 @@ int grx500_umt_set_mode(u32 umt_id, u32 ep_id, enum grx500_umt_mode umt_mode,
 	if (port->sw_timer_init)
 		hrtimer_cancel(&port->sw_timer);
 
-	if (port->dqpc_reg && port->dst_mapped_phys != pa) {
-		new_iomem = ioremap(pa, 4);
+	if (port->dqpc_reg && port->dst_mapped_phys != sw_pa) {
+		new_iomem = ioremap(sw_pa, 4);
 		if (!new_iomem)
 			return -ENOMEM;
 	}
@@ -302,28 +319,24 @@ int grx500_umt_set_mode(u32 umt_id, u32 ep_id, enum grx500_umt_mode umt_mode,
 	if (new_iomem) {
 		old_iomem = port->dst_iomem;
 		port->dst_iomem = new_iomem;
-		port->dst_mapped_phys = pa;
+		port->dst_mapped_phys = sw_pa;
 	}
 
-	grx500_umt_hw_enable(ctx, umt_id, false);
-	/* Toggle mode while disabled to reset internal UMT counter (vendor umt_reset_umt). */
-	grx500_umt_hw_set_mode(ctx, umt_id,
-			       umt_mode == GRX500_UMT_SELFCNT_MODE ?
-			       GRX500_UMT_USER_MODE : GRX500_UMT_SELFCNT_MODE);
+	grx500_umt_hw_reset_cnt(ctx, umt_id, umt_mode);
+	port->umt_mode = umt_mode;
 	port->dst_phys = phy_dst;
 	port->period_us = period_us;
 	WRITE_ONCE(port->enabled, enable);
 
-	grx500_umt_hw_set_mode(ctx, umt_id, umt_mode);
 	grx500_umt_hw_set_msgmode(ctx, umt_id, msg_mode);
 	grx500_umt_hw_set_dst(ctx, umt_id, phy_dst);
 	grx500_umt_hw_set_period(ctx, umt_id, period_us);
-	if (!port->dqpc_reg)
-		grx500_umt_hw_enable(ctx, umt_id, enable);
+	grx500_umt_hw_enable(ctx, umt_id, enable);
 	dev_info(ctx->dev,
-		 "UMT%u configured (%s): ep=%u cbm_pid=%u dma_cid=%u dst=0x%08x period=%uus en=%u gctrl=0x%08x mux=0x%08x\n",
-		 umt_id, port->dqpc_reg ? "SW_MODE" : "HW",
+		 "UMT%u configured (%s): ep=%u cbm_pid=%u dma_cid=%u dst=0x%08x sw_dst=0x%08x period=%uus en=%u gctrl=0x%08x mux=0x%08x\n",
+		 umt_id, port->dqpc_reg ? "HW+SW" : "HW",
 		 ep_id, port->cbm_pid, port->dma_cid, phy_dst,
+		 port->dqpc_reg ? sw_pa : 0,
 		 period_us, enable, grx500_umt_read(ctx, GRX500_MCPY_GCTRL),
 		 grx500_umt_read(ctx, GRX500_MCPY_UMT_TRG_MUX));
 	spin_unlock_irqrestore(&port->lock, flags);
@@ -365,8 +378,10 @@ int grx500_umt_enable(u32 umt_id, u32 ep_id, bool enable)
 		port->dq_idx = __raw_readl(port->dqpc_reg);
 		port->sw_last_dqpc = port->dq_idx;
 	}
-	if (!port->dqpc_reg)
-		grx500_umt_hw_enable(ctx, umt_id, enable);
+	if (!enable)
+		grx500_umt_hw_reset_cnt(ctx, umt_id, port->umt_mode);
+	else
+		grx500_umt_hw_enable(ctx, umt_id, true);
 	spin_unlock_irqrestore(&port->lock, flags);
 
 	if (port->dqpc_reg && enable && port->sw_timer_init)
