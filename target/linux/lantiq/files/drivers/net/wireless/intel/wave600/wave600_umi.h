@@ -10,6 +10,7 @@
 
 struct cfg80211_ap_settings;
 struct cfg80211_beacon_data;
+struct cfg80211_bss;
 struct cfg80211_chan_def;
 struct wave600_dev;
 struct wave600_radio;
@@ -33,6 +34,8 @@ struct wave600_vap;
 #define W600_NETWORK_11AN_MIXED			8	/* NETWORK_MODES_E (5 GHz) */
 #define W600_VAP_OPERATION_ADD			1
 #define W600_VAP_OPERATION_DEL			2
+#define W600_VAP_MODE_AP			0	/* OPERATION_MODE_NORMAL */
+#define W600_VAP_MODE_VSTA			3	/* OPERATION_MODE_VSTA (vendor mhi_umi.h:120) */
 #define W600_OPERATE_RATE_SET_11BGN		0xffffffffU
 #define W600_BSS_BASIC_RATE_SET_11BGN_DEFAULT	0x00007800U
 #define W600_OPERATE_RATE_SET_11AN		0xffff80ffU
@@ -87,7 +90,11 @@ int wave600_send_set_chan(struct wave600_radio *radio, u8 chan, u8 width,
 int wave600_send_set_bss(struct wave600_vap *vap,
 			 struct cfg80211_ap_settings *settings,
 			 bool is_5g);
-int wave600_send_add_vap(struct wave600_vap *vap, bool is_5g);
+int wave600_send_set_sta_bss(struct wave600_vap *vap, struct cfg80211_bss *bss);
+int wave600_send_sta_beacon_interval(struct wave600_vap *vap, u16 interval);
+int wave600_send_add_vap(struct wave600_vap *vap, bool is_5g, u8 mode);
+int wave600_send_add_master_dummy_vap(struct wave600_radio *radio, bool is_5g);
+int wave600_send_remove_master_dummy_vap(struct wave600_radio *radio);
 int wave600_send_vap_db_add(struct wave600_vap *vap);
 int wave600_send_vap_db_del(struct wave600_vap *vap);
 int wave600_send_mib_pre_activate(struct wave600_radio *radio, bool is_5g,

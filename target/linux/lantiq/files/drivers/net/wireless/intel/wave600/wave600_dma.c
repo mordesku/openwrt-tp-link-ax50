@@ -41,6 +41,7 @@
 #include "wave600_ipc.h"
 #include "wave600_umi.h"
 #include "wave600_dma.h"
+#include "wave600_cfg80211.h"
 
 #define W600_OWN_POLL_ITERS	1000
 
@@ -530,12 +531,13 @@ static int wave600_dma_mgmt_rx(struct wave600_dma *dma, int budget)
 			u8 radio_idx = (ep ^ 1) & 1;
 			struct wave600_radio *radio = (radio_idx < 2) ? &wdev->radios[radio_idx] : NULL;
 			struct wave600_vap *vap = wave600_radio_vap_by_id(radio, vap_id);
-			struct wave600_vap *rx_vap = (vap && vap->ap_started && vap->wdev_net) ? vap :
+			struct wave600_vap *rx_vap = (vap && (vap->ap_started || wave600_vap_sta_active(vap)) && vap->wdev_net) ? vap :
 						     wave600_radio_first_active_vap(radio);
 			int freq = (radio && radio->scan_in_progress && radio->scan_freq) ? radio->scan_freq :
 				   ((radio && radio->ap_freq) ? radio->ap_freq :
 				   ((radio_idx == 1) ? 5180 : 2437));
 			bool is_eapol;
+			u32 rx_len = len;
 			u32 sync_len = offset + len;
 			u32 metrics_off = offset + len + 16 - ((offset + len) & 15);
 			s8 measured_rssi = 0;
@@ -599,12 +601,32 @@ static int wave600_dma_mgmt_rx(struct wave600_dma *dma, int budget)
 						}
 					}
 				}
-			} else if (radio && (radio->scan_in_progress || (rx_vap && rx_vap->ap_started && rx_vap->wdev_net))) {
+			} else if (radio && (radio->scan_in_progress ||
+				   (rx_vap && (rx_vap->ap_started || wave600_vap_sta_active(rx_vap)) && rx_vap->wdev_net))) {
 				int sig = (measured_rssi != 0) ? measured_rssi :
 					  (rx_vap && rx_vap->sta_signal ? rx_vap->sta_signal :
 					   (radio->sta_signal ? radio->sta_signal : 0));
 
-				if (len >= sizeof(struct ieee80211_hdr_3addr) && radio->wiphy) {
+				/*
+				 * Vendor shared/frame.c:622-636: WAV654 hardware decrypts
+				 * PMF-protected unicast management frames in place but leaves
+				 * the 8-byte CCMP header between the 24-byte 802.11 header and
+				 * the frame body. Strip it before handing the frame to cfg80211.
+				 */
+				if (rx_len >= sizeof(struct ieee80211_hdr_3addr) + IEEE80211_CCMP_HDR_LEN) {
+					__le16 pfc = ((struct ieee80211_hdr *)data)->frame_control;
+
+					if (ieee80211_has_protected(pfc) &&
+					    !ieee80211_is_auth(pfc) &&
+					    (!wave600_vap_is_sta(rx_vap) || !is_multicast_ether_addr(data + 4))) {
+						rx_len -= IEEE80211_CCMP_HDR_LEN;
+						memmove(data + sizeof(struct ieee80211_hdr_3addr),
+							data + sizeof(struct ieee80211_hdr_3addr) + IEEE80211_CCMP_HDR_LEN,
+							rx_len - sizeof(struct ieee80211_hdr_3addr));
+					}
+				}
+
+				if (rx_len >= sizeof(struct ieee80211_hdr_3addr) && radio->wiphy) {
 					__le16 fc = ((struct ieee80211_hdr *)data)->frame_control;
 
 					if (ieee80211_is_beacon(fc) || ieee80211_is_probe_resp(fc)) {
@@ -616,15 +638,32 @@ static int wave600_dma_mgmt_rx(struct wave600_dma *dma, int budget)
 
 							bss = cfg80211_inform_bss_frame(radio->wiphy, chan,
 											(struct ieee80211_mgmt *)data,
-											len, sig_mbm, GFP_ATOMIC);
+											rx_len, sig_mbm, GFP_ATOMIC);
 							if (bss)
 								cfg80211_put_bss(radio->wiphy, bss);
 						}
 					}
 				}
 
-				if (rx_vap && rx_vap->ap_started && rx_vap->wdev_net) {
-					if (len >= 24 && !is_multicast_ether_addr(data + 10)) {
+				if (rx_vap && (rx_vap->ap_started || wave600_vap_sta_active(rx_vap)) && rx_vap->wdev_net) {
+					struct wave600_vap *sta_target = NULL;
+					int v;
+
+					if (rx_len >= sizeof(struct ieee80211_hdr_3addr)) {
+						for (v = 0; v < WAVE600_MAX_VAPS_PER_RADIO; v++) {
+							struct wave600_vap *tvap = radio->vaps[v];
+
+							if (wave600_vap_sta_active(tvap) && tvap->ndev &&
+							    ether_addr_equal(data + 4, tvap->ndev->dev_addr)) {
+								sta_target = tvap;
+								break;
+							}
+						}
+					}
+					if (sta_target)
+						rx_vap = sta_target;
+
+					if (rx_len >= 24 && !is_multicast_ether_addr(data + 10)) {
 						struct wave600_station *sta = wave600_find_sta(rx_vap, data + 10);
 						if (sta) {
 							if (measured_rssi != 0) {
@@ -670,7 +709,17 @@ static int wave600_dma_mgmt_rx(struct wave600_dma *dma, int budget)
 					}
 
 					cfg80211_rx_mgmt(rx_vap->wdev_net, freq, sig,
-							 data, len, 0);
+							 data, rx_len, 0);
+					if (sta_target && rx_len >= sizeof(struct ieee80211_hdr_3addr)) {
+						__le16 fc = ((struct ieee80211_hdr *)data)->frame_control;
+
+						if (ieee80211_is_auth(fc) ||
+						    ieee80211_is_assoc_resp(fc) ||
+						    ieee80211_is_reassoc_resp(fc) ||
+						    ieee80211_is_deauth(fc) ||
+						    ieee80211_is_disassoc(fc))
+							wave600_cfg80211_queue_mlme(sta_target, data, rx_len);
+					}
 				}
 			}
 
@@ -737,7 +786,8 @@ int wave600_dma_mgmt_tx(struct wave600_vap *vap, const u8 *buf, size_t len)
 	bool mcf;
 
 	if (!dma->data_path_ready || !dma->mgmt_tx_pool ||
-	    (!vap->ap_started && !radio->scan_in_progress))
+	    (!vap->ap_started && !radio->scan_in_progress &&
+	     !wave600_vap_sta_active(vap)))
 		return -ENETDOWN;
 
 	if (len > WAVE600_DMA_MGMT_BUF_SIZE)
@@ -793,6 +843,12 @@ int wave600_dma_mgmt_tx(struct wave600_vap *vap, const u8 *buf, size_t len)
 	hd.bd_index = cpu_to_le32(FIELD_PREP(W600_TX_BD_INDEX, slot_idx));
 
 	wave600_dma_ring_push(dma, r, &hd);
+	if (subtype == (IEEE80211_STYPE_AUTH >> 4) && wave600_vap_is_sta(vap))
+		dev_dbg(wdev->dev,
+			"Radio %u VAP %u STA auth TX submitted: sid=%u unknown_sid=%u len=%zu slot=%u\n",
+			radio->radio_idx, vap->vap_id,
+			(u32)FIELD_GET(W600_TX_STAID, info0_val),
+			!!(info0_val & W600_TX_UNKNOWN_SID), len, slot_idx);
 	spin_unlock_irqrestore(&dma->tx_lock, flags);
 	return 0;
 }
@@ -811,7 +867,8 @@ int wave600_dma_mgmt_tx_eapol(struct wave600_vap *vap, const u8 *buf, size_t len
 	const struct ethhdr *eth = (const struct ethhdr *)buf;
 
 	if (!dma->data_path_ready || !dma->mgmt_tx_pool ||
-	    (!vap->ap_started && !radio->scan_in_progress))
+	    (!vap->ap_started && !radio->scan_in_progress &&
+	     !wave600_vap_sta_active(vap)))
 		return -ENETDOWN;
 
 	if (len > WAVE600_DMA_MGMT_BUF_SIZE)
@@ -832,7 +889,7 @@ int wave600_dma_mgmt_tx_eapol(struct wave600_vap *vap, const u8 *buf, size_t len
 		    FIELD_PREP(W600_TX_VAPID, vap->vap_id);
 
 	if (len >= ETH_HLEN) {
-		int sid = wave600_vap_find_sid(vap, eth->h_dest);
+		int sid = wave600_vap_find_tx_sid(vap, eth->h_dest);
 		if (sid >= 0) {
 			info0_val |= FIELD_PREP(W600_TX_STAID, (u16)sid);
 		} else {
@@ -978,12 +1035,14 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	u32 bd;
 	unsigned long flags;
 	u32 info0;
+	bool sta_mode;
 
 	if (!vap || !radio)
 		goto drop;
 
 	wdev = radio->wdev;
 	dma = &wdev->dma;
+	sta_mode = wave600_vap_is_sta(vap);
 
 	if (!dma->data_path_ready) {
 		dma->tx_dropped++;
@@ -1009,7 +1068,7 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		ret = wave600_dma_mgmt_tx_eapol(vap, skb->data, skb->len);
 		if (ret == 0) {
 			const struct ethhdr *eth = (const struct ethhdr *)skb->data;
-			struct wave600_station *sta = wave600_find_sta(vap, eth->h_dest);
+			struct wave600_station *sta = wave600_find_tx_sta(vap, eth->h_dest);
 
 			if (sta) {
 				sta->tx_packets++;
@@ -1026,8 +1085,8 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		return NETDEV_TX_OK;
 	}
 
-	if (!is_multicast_ether_addr(skb->data)) {
-		int sid = wave600_vap_find_sid(vap, skb->data);
+	if (sta_mode || !is_multicast_ether_addr(skb->data)) {
+		int sid = wave600_vap_find_tx_sid(vap, skb->data);
 
 		if (sid < 0) {
 			/*
@@ -1047,9 +1106,9 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 		u32 skb_len = skb->len;
 		int ret;
 
-		if (!is_multicast_ether_addr(skb->data)) {
-			int sid = wave600_vap_find_sid(vap, skb->data);
-			struct wave600_station *sta = wave600_find_sta(vap, skb->data);
+		if (sta_mode || !is_multicast_ether_addr(skb->data)) {
+			int sid = wave600_vap_find_tx_sid(vap, skb->data);
+			struct wave600_station *sta = wave600_find_tx_sta(vap, skb->data);
 
 			if (sid >= 0)
 				subif_id = ((u16)vap->vap_id << 8) | ((u16)sid & 0xffu);
@@ -1086,10 +1145,10 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	 */
 	info0 = FIELD_PREP(W600_TX_VAPID, vap->vap_id) |
 		FIELD_PREP(W600_TX_FRAMETYPE, W600_FRAME_TYPE_ETHERNET);
-	if (is_multicast_ether_addr(skb->data)) {
+	if (!sta_mode && is_multicast_ether_addr(skb->data)) {
 		info0 |= W600_TX_MCF;
 	} else {
-		int sid = wave600_vap_find_sid(vap, skb->data);
+		int sid = wave600_vap_find_tx_sid(vap, skb->data);
 
 		if (sid >= 0)
 			info0 |= FIELD_PREP(W600_TX_STAID, (u16)sid);
@@ -1136,8 +1195,8 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	hd.bd_index = cpu_to_le32(FIELD_PREP(W600_TX_BD_INDEX, bd));
 	wave600_dma_ring_push(dma, &dma->tx, &hd);
 	spin_unlock_irqrestore(&dma->tx_lock, flags);
-	if (!is_multicast_ether_addr(skb->data)) {
-		struct wave600_station *sta = wave600_find_sta(vap, skb->data);
+	if (sta_mode || !is_multicast_ether_addr(skb->data)) {
+		struct wave600_station *sta = wave600_find_tx_sta(vap, skb->data);
 
 		if (sta) {
 			sta->tx_packets++;
@@ -1270,6 +1329,7 @@ static int wave600_netdev_open(struct net_device *ndev)
 static int wave600_netdev_stop(struct net_device *ndev)
 {
 	netif_stop_queue(ndev);
+	wave600_cfg80211_stop_sta(wave600_ndev_to_vap(ndev));
 	return 0;
 }
 
@@ -1288,8 +1348,9 @@ static int wave600_ndo_set_mac_address(struct net_device *ndev, void *addr)
 	if (ret)
 		return ret;
 
-	/* Vendor core_config.c:1235: sync MIB_IEEE_ADDRESS immediately for master VAP */
-	if (vap && vap->vap_id == 0 && vap->radio && vap->radio->wdev &&
+	/* Sync MIB_IEEE_ADDRESS immediately for master VAP and active VSTA VAPs. */
+	if (vap && (vap->vap_id == 0 || (wave600_vap_is_sta(vap) && vap->vap_added)) &&
+	    vap->radio && vap->radio->wdev &&
 	    vap->radio->wdev->state == W600_STATE_RUNNING &&
 	    !atomic_read(&vap->radio->wdev->in_recovery))
 		wave600_send_mib_ieee_addr(vap);
@@ -1755,7 +1816,8 @@ static int wave600_dcdp_get_subif(struct net_device *ndev, const u8 *mac,
 	if (!vap || !mac || !subif_id)
 		return -EINVAL;
 
-	sid = wave600_vap_find_sid(vap, mac);
+	/* Routed STA traffic may target a gateway/host behind the associated AP. */
+	sid = wave600_vap_find_tx_sid(vap, mac);
 	if (sid < 0)
 		return -ENOENT;
 

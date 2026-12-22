@@ -169,6 +169,8 @@ static void wave600_recovery_work_fn(struct work_struct *work)
 		wave600_cfg80211_abort_scan(r);
 		r->radio_enabled = false;
 		r->preactivated = false;
+		r->master_dummy_added = false;
+		r->last_switch_type = 0;
 		for (v = 0; v < WAVE600_MAX_VAPS_PER_RADIO; v++) {
 			struct wave600_vap *vap = r->vaps[v];
 
@@ -176,6 +178,10 @@ static void wave600_recovery_work_fn(struct work_struct *work)
 				continue;
 
 			vap->vap_added = false;
+			vap->sta_bss_ready = false;
+			vap->auth_sid_valid = false;
+			vap->auth_pending = false;
+			vap->is_secure = false;
 			for (s = 0; s < WAVE600_MAX_STATIONS; s++) {
 				if (vap->stations[s].valid && prev_sta) {
 					int c = prev_sta->cnt[i][v];
@@ -367,7 +373,25 @@ static void wave600_recovery_work_fn(struct work_struct *work)
 		for (v = 0; v < WAVE600_MAX_VAPS_PER_RADIO; v++) {
 			struct wave600_vap *vap = r->vaps[v];
 
-			if (!vap || !vap->ap_started || !vap->ndev || !vap->wdev_net)
+			if (!vap || !vap->ndev || !vap->wdev_net)
+				continue;
+
+			if (wave600_vap_is_sta(vap)) {
+				if (prev_sta && prev_sta->cnt[i][v] > 0) {
+					memset(deauth, 0, sizeof(deauth));
+					deauth[0] = 0xc0; /* IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_DEAUTH */
+					deauth[1] = 0x00;
+					memcpy(deauth + 4, vap->ndev->dev_addr, ETH_ALEN);
+					memcpy(deauth + 10, prev_sta->macs[i][v][0], ETH_ALEN);
+					memcpy(deauth + 16, prev_sta->macs[i][v][0], ETH_ALEN);
+					deauth[24] = 1; /* WLAN_REASON_UNSPECIFIED */
+					deauth[25] = 0;
+					wave600_cfg80211_queue_mlme(vap, deauth, sizeof(deauth));
+				}
+				continue;
+			}
+
+			if (!vap->ap_started)
 				continue;
 
 			if (prev_sta) {
@@ -404,7 +428,29 @@ static void wave600_recovery_work_fn(struct work_struct *work)
 	return;
 
 err_out:
-	kfree(prev_sta);
+	if (prev_sta) {
+		for (i = 0; i < 2; i++) {
+			struct wave600_radio *r = &wdev->radios[i];
+			int v;
+			u8 deauth[26];
+
+			for (v = 0; v < WAVE600_MAX_VAPS_PER_RADIO; v++) {
+				struct wave600_vap *vap = r->vaps[v];
+
+				if (!vap || !vap->ndev || !wave600_vap_is_sta(vap) ||
+				    prev_sta->cnt[i][v] == 0)
+					continue;
+				memset(deauth, 0, sizeof(deauth));
+				deauth[0] = 0xc0; /* IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_DEAUTH */
+				memcpy(deauth + 4, vap->ndev->dev_addr, ETH_ALEN);
+				memcpy(deauth + 10, prev_sta->macs[i][v][0], ETH_ALEN);
+				memcpy(deauth + 16, prev_sta->macs[i][v][0], ETH_ALEN);
+				deauth[24] = 1; /* WLAN_REASON_UNSPECIFIED */
+				wave600_cfg80211_queue_mlme(vap, deauth, sizeof(deauth));
+			}
+		}
+		kfree(prev_sta);
+	}
 	dev_err(wdev->dev, "=== WAV654 HARDWARE RECOVERY FAILED (%d) ===\n", ret);
 	wdev->state = W600_STATE_FAULT;
 	atomic_set(&wdev->in_recovery, 0);

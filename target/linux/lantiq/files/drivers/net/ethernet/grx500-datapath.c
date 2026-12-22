@@ -325,10 +325,15 @@ struct grx500_datapath {
 
 static struct grx500_datapath *g_grx500_dp;
 
+struct grx500_flow_block {
+	struct grx500_datapath *dp;
+};
+
 struct grx500_pae_flow_entry {
 	struct hlist_node hnode;
 	unsigned long cookie;
 	u16 session_idx;
+	struct grx500_flow_block *owner;
 };
 
 static struct grx500_datapath *grx500_conduit_priv(struct net_device *ndev)
@@ -1513,34 +1518,77 @@ static int grx500_poll(struct napi_struct *napi, int budget)
 
 			if (sppid == GRX500_DCDP_EP_WLAN0 ||
 			    sppid == GRX500_DCDP_EP_WLAN1) {
+				static const u8 bcast_mac[ETH_ALEN] = {
+					0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+				};
 				const struct ethhdr *eh =
 					(const struct ethhdr *)(data + GRX500_PMAC_SIZE);
+				u32 rx_slot = (sppid ^ 1) & 1;
+				struct net_device *sta_fallback = NULL;
 				int i, j;
 
+				/*
+				 * Pass 1: exact local destination MAC match across all
+				 * active DCDP ports (handles STA unicast traffic where
+				 * eh->h_source is a remote host behind the AP, as well
+				 * as AP unicast traffic addressed to the router).
+				 * On WAV654 DBDC DC_MODE_0, firmware tags RX sppid with
+				 * radio->ep (Radio 0 = 1 -> sppid 9, Radio 1 = 0 ->
+				 * sppid 8), inverted relative to dcdp_ports[i].ep_id.
+				 */
 				for (i = 0; i < GRX500_DCDP_MAX_RADIOS && !wlan_ndev; i++) {
 					struct grx500_dcdp_port *p = &dp->dcdp_ports[i];
 
 					if (!p->active)
 						continue;
 					for (j = 0; j < GRX500_DCDP_MAX_NETDEVS; j++) {
-						u16 sid = 0;
+						struct net_device *cand = p->netdevs[j].ndev;
+
+						if (cand && ether_addr_equal(eh->h_dest, cand->dev_addr)) {
+							wlan_ndev = cand;
+							break;
+						}
+					}
+				}
+
+				/*
+				 * Pass 2: match AP peer by eh->h_source across active
+				 * ports. Prefer exact AP peer matches (where broadcast
+				 * MAC does not resolve) over wildcard STA peers so AP+STA
+				 * coexistence never misroutes AP traffic. For STA
+				 * broadcast/multicast fallback, prefer the originating
+				 * radio slot ((sppid ^ 1) & 1).
+				 */
+				for (i = 0; i < GRX500_DCDP_MAX_RADIOS && !wlan_ndev; i++) {
+					struct grx500_dcdp_port *p = &dp->dcdp_ports[i];
+
+					if (!p->active)
+						continue;
+					for (j = 0; j < GRX500_DCDP_MAX_NETDEVS; j++) {
+						u16 sid = 0, bsid = 0;
 
 						if (p->netdevs[j].ndev &&
 						    p->netdevs[j].get_subif &&
 						    p->netdevs[j].get_subif(p->netdevs[j].ndev,
 									    eh->h_source,
 									    &sid) == 0) {
-							wlan_ndev = p->netdevs[j].ndev;
-							break;
+							if (p->netdevs[j].get_subif(p->netdevs[j].ndev,
+										    bcast_mac,
+										    &bsid) != 0) {
+								wlan_ndev = p->netdevs[j].ndev;
+								break;
+							}
+							if (!sta_fallback || (u32)i == rx_slot)
+								sta_fallback = p->netdevs[j].ndev;
 						}
 					}
 				}
+				if (!wlan_ndev && sta_fallback)
+					wlan_ndev = sta_fallback;
 				if (!wlan_ndev) {
-					u32 slot = sppid & 1;
-
-					if (dp->dcdp_ports[slot].active &&
-					    dp->dcdp_ports[slot].dev)
-						wlan_ndev = dp->dcdp_ports[slot].dev;
+					if (dp->dcdp_ports[rx_slot].active &&
+					    dp->dcdp_ports[rx_slot].dev)
+						wlan_ndev = dp->dcdp_ports[rx_slot].dev;
 					else if (dp->dcdp_ports[0].active)
 						wlan_ndev = dp->dcdp_ports[0].dev;
 				}
@@ -1896,9 +1944,11 @@ static void grx500_set_rx_mode(struct net_device *ndev)
 }
 
 static int grx500_pae_cls_replace(struct grx500_datapath *dp,
-				  struct flow_cls_offload *f);
+				  struct flow_cls_offload *f,
+				  struct grx500_flow_block *owner);
 static int grx500_pae_cls_destroy(struct grx500_datapath *dp,
-				  struct flow_cls_offload *f);
+				  struct flow_cls_offload *f,
+				  struct grx500_flow_block *owner);
 
 static bool grx500_dcdp_find_netdev(struct grx500_datapath *dp,
 				    struct net_device *ndev,
@@ -2048,7 +2098,8 @@ static int grx500_pae_parse_mangle(const struct flow_action_entry *act,
 }
 
 static int grx500_pae_cls_replace(struct grx500_datapath *dp,
-				  struct flow_cls_offload *f)
+				  struct flow_cls_offload *f,
+				  struct grx500_flow_block *owner)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
 	struct flow_dissector *dissector = rule->match.dissector;
@@ -2203,8 +2254,12 @@ static int grx500_pae_cls_replace(struct grx500_datapath *dp,
 				return -EOPNOTSUPP;
 			ret = get_subif(out_dev, flow.dst_mac,
 					&flow.dst_subif_id);
-			if (ret)
+			if (ret) {
+				dp->pae_last_stage = 10;
+				dp->pae_last_err = ret;
+				dp->pae_replace_err++;
 				return ret;
+			}
 		}
 	}
 
@@ -2242,6 +2297,7 @@ static int grx500_pae_cls_replace(struct grx500_datapath *dp,
 
 	entry->cookie = f->cookie;
 	entry->session_idx = sess_idx;
+	entry->owner = owner;
 	hash_add(dp->pae_flows, &entry->hnode, entry->cookie);
 	dp->pae_replace_ok++;
 	mutex_unlock(&dp->pae_lock);
@@ -2249,7 +2305,8 @@ static int grx500_pae_cls_replace(struct grx500_datapath *dp,
 }
 
 static int grx500_pae_cls_destroy(struct grx500_datapath *dp,
-				  struct flow_cls_offload *f)
+				  struct flow_cls_offload *f,
+				  struct grx500_flow_block *owner)
 {
 	struct grx500_pae_flow_entry *entry;
 	int ret = 0;
@@ -2259,7 +2316,7 @@ static int grx500_pae_cls_destroy(struct grx500_datapath *dp,
 
 	mutex_lock(&dp->pae_lock);
 	entry = grx500_pae_flow_lookup(dp, f->cookie);
-	if (entry) {
+	if (entry && entry->owner == owner) {
 		ret = grx500_pae_session_del(dp->pae, entry->session_idx);
 		hash_del(&entry->hnode);
 		kfree(entry);
@@ -2270,7 +2327,8 @@ static int grx500_pae_cls_destroy(struct grx500_datapath *dp,
 }
 
 static int grx500_pae_cls_stats(struct grx500_datapath *dp,
-				struct flow_cls_offload *f)
+				struct flow_cls_offload *f,
+				struct grx500_flow_block *owner)
 {
 	struct grx500_pae_flow_entry *entry;
 	bool hit = false;
@@ -2282,7 +2340,7 @@ static int grx500_pae_cls_stats(struct grx500_datapath *dp,
 
 	mutex_lock(&dp->pae_lock);
 	entry = grx500_pae_flow_lookup(dp, f->cookie);
-	if (!entry) {
+	if (!entry || entry->owner != owner) {
 		mutex_unlock(&dp->pae_lock);
 		return -ENOENT;
 	}
@@ -2304,7 +2362,8 @@ static int grx500_pae_cls_stats(struct grx500_datapath *dp,
 static int grx500_ft_block_cb(enum tc_setup_type type, void *type_data,
 			      void *cb_priv)
 {
-	struct grx500_datapath *dp = cb_priv;
+	struct grx500_flow_block *owner = cb_priv;
+	struct grx500_datapath *dp = owner->dp;
 	struct flow_cls_offload *f = type_data;
 
 	if (type != TC_SETUP_CLSFLOWER)
@@ -2312,14 +2371,37 @@ static int grx500_ft_block_cb(enum tc_setup_type type, void *type_data,
 
 	switch (f->command) {
 	case FLOW_CLS_REPLACE:
-		return grx500_pae_cls_replace(dp, f);
+		return grx500_pae_cls_replace(dp, f, owner);
 	case FLOW_CLS_DESTROY:
-		return grx500_pae_cls_destroy(dp, f);
+		return grx500_pae_cls_destroy(dp, f, owner);
 	case FLOW_CLS_STATS:
-		return grx500_pae_cls_stats(dp, f);
+		return grx500_pae_cls_stats(dp, f, owner);
 	default:
 		return -EOPNOTSUPP;
 	}
+}
+
+static void grx500_ft_block_release(void *cb_priv)
+{
+	struct grx500_flow_block *owner = cb_priv;
+	struct grx500_datapath *dp = owner->dp;
+	struct grx500_pae_flow_entry *entry;
+	struct hlist_node *tmp;
+	int bucket;
+
+	/* Purge only this block's hardware PAE entries on flowtable/device teardown. */
+	mutex_lock(&dp->pae_lock);
+	hash_for_each_safe(dp->pae_flows, bucket, tmp, entry, hnode) {
+		if (entry->owner != owner)
+			continue;
+		if (dp->pae)
+			grx500_pae_session_del(dp->pae, entry->session_idx);
+		hash_del(&entry->hnode);
+		kfree(entry);
+		dp->pae_del_cnt++;
+	}
+	mutex_unlock(&dp->pae_lock);
+	kfree(owner);
 }
 
 static int grx500_setup_tc(struct net_device *ndev, enum tc_setup_type type,
@@ -2328,6 +2410,7 @@ static int grx500_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 	struct grx500_datapath *dp = grx500_conduit_priv(ndev);
 	struct flow_block_offload *f = type_data;
 	struct flow_block_cb *block_cb;
+	struct grx500_flow_block *owner;
 
 	if (type != TC_SETUP_FT)
 		return -EOPNOTSUPP;
@@ -2343,9 +2426,16 @@ static int grx500_setup_tc(struct net_device *ndev, enum tc_setup_type type,
 			flow_block_cb_incref(block_cb);
 			return 0;
 		}
-		block_cb = flow_block_cb_alloc(grx500_ft_block_cb, dp, dp, NULL);
-		if (IS_ERR(block_cb))
+		owner = kzalloc(sizeof(*owner), GFP_KERNEL);
+		if (!owner)
+			return -ENOMEM;
+		owner->dp = dp;
+		block_cb = flow_block_cb_alloc(grx500_ft_block_cb, dp, owner,
+					       grx500_ft_block_release);
+		if (IS_ERR(block_cb)) {
+			kfree(owner);
 			return PTR_ERR(block_cb);
+		}
 		flow_block_cb_incref(block_cb);
 		flow_block_cb_add(block_cb, f);
 		return 0;
@@ -3160,6 +3250,16 @@ int grx500_dcdp_reset_port(struct grx500_dcdp_port *port)
 		dev_err(dp->dev, "DCDP reset: umt_enable failed: %d\n", ret);
 
 	if (port->dma_ch_open) {
+		ret = ltq_dma_chan_desc_cfg(port->dma_ch, port->rx_out.dma,
+					    port->rx_out.entries);
+		if (ret) {
+			dev_err(dp->dev,
+				"DCDP reset: ltq_dma_chan_desc_cfg(ch=%u) failed: %d\n",
+				port->dma_ch, ret);
+			port->dma_ch_open = false;
+			mutex_unlock(&dp->dcdp_lock);
+			return ret;
+		}
 		ret = ltq_dma_chan_on(port->dma_ch);
 		if (ret) {
 			dev_err(dp->dev,
@@ -3299,21 +3399,16 @@ EXPORT_SYMBOL_GPL(grx500_dcdp_unbind_netdev);
 int grx500_dcdp_setup_tc(enum tc_setup_type type, void *type_data)
 {
 	struct grx500_datapath *dp = READ_ONCE(g_grx500_dp);
-	struct flow_cls_offload *f = type_data;
 
-	if (!dp || type != TC_SETUP_FT || !f)
+	if (!dp || !dp->ndev || type != TC_SETUP_FT || !type_data)
 		return -EOPNOTSUPP;
 
-	switch (f->command) {
-	case FLOW_CLS_REPLACE:
-		return grx500_pae_cls_replace(dp, f);
-	case FLOW_CLS_DESTROY:
-		return grx500_pae_cls_destroy(dp, f);
-	case FLOW_CLS_STATS:
-		return 0;
-	default:
-		return -EOPNOTSUPP;
-	}
+	/*
+	 * TC_SETUP_FT supplies struct flow_block_offload, not flow_cls_offload.
+	 * Share the conduit binding/refcount path; individual rules and stats
+	 * arrive later as TC_SETUP_CLSFLOWER through grx500_ft_block_cb().
+	 */
+	return grx500_setup_tc(dp->ndev, type, type_data);
 }
 EXPORT_SYMBOL_GPL(grx500_dcdp_setup_tc);
 

@@ -66,6 +66,8 @@ struct wave600_station {
 	bool is_he;
 	bool is_vht;
 	bool is_ht;
+	bool is_wme;
+	bool is_mfp;
 	u8 nss;
 	u8 bw;
 
@@ -74,6 +76,7 @@ struct wave600_station {
 	u64 tx_bytes;
 	u32 rx_packets;
 	u32 tx_packets;
+	struct rtnl_link_stats64 netdev_stats_base;
 
 	/* Firmware MHI per-SID counters (include DC_MODE_0 offloaded traffic) */
 	bool fw_cntrs_valid;
@@ -158,6 +161,7 @@ struct wave600_vap {
 	struct net_device *ndev;
 	struct wireless_dev *wdev_net;
 	bool vap_added;
+	bool removing;
 	bool ap_started;
 	bool is_secure;
 	s8 sta_signal;
@@ -191,6 +195,22 @@ struct wave600_vap {
 	} group_keys[4];
 	bool has_default_group_key;
 	u8 default_group_key_idx;
+
+	/* Client (STATION / VSTA) SME state */
+	bool auth_sid_valid;
+	u16 auth_sid;
+	u8 auth_sid_bssid[ETH_ALEN];
+	bool auth_pending;
+	bool sta_bss_ready;
+	bool sta_use_mfp;
+	bool sta_ht_enabled;
+	bool sta_vht_enabled;
+	bool sta_he_enabled;
+	struct cfg80211_bss *assoc_bss;
+	struct wiphy_delayed_work auth_timeout_work;
+	struct wiphy_delayed_work assoc_timeout_work;
+	struct wiphy_work mlme_rx_work;
+	struct sk_buff_head mlme_rx_queue;
 };
 
 struct wave600_vif_priv {
@@ -211,6 +231,7 @@ struct wave600_radio {
 
 	bool radio_enabled;
 	bool preactivated;
+	bool master_dummy_added;
 	struct cfg80211_chan_def chandef;
 	u16 ap_channel;
 	u8 ap_width;
@@ -339,6 +360,18 @@ static inline struct wave600_vap *wave600_radio_vap_by_id(struct wave600_radio *
 	return radio->vaps[vap_id];
 }
 
+static inline bool wave600_vap_is_sta(const struct wave600_vap *vap)
+{
+	return vap && vap->wdev_net &&
+	       vap->wdev_net->iftype == NL80211_IFTYPE_STATION;
+}
+
+static inline bool wave600_vap_sta_active(const struct wave600_vap *vap)
+{
+	return wave600_vap_is_sta(vap) && vap->vap_added &&
+	       vap->radio && vap->radio->radio_enabled;
+}
+
 static inline struct wave600_vap *wave600_radio_first_active_vap(struct wave600_radio *radio)
 {
 	int i;
@@ -346,7 +379,8 @@ static inline struct wave600_vap *wave600_radio_first_active_vap(struct wave600_
 	if (!radio)
 		return NULL;
 	for (i = 0; i < WAVE600_MAX_VAPS_PER_RADIO; i++) {
-		if (radio->vaps[i] && radio->vaps[i]->ap_started)
+		if (radio->vaps[i] &&
+		    (radio->vaps[i]->ap_started || wave600_vap_sta_active(radio->vaps[i])))
 			return radio->vaps[i];
 	}
 	for (i = 0; i < WAVE600_MAX_VAPS_PER_RADIO; i++) {
@@ -364,6 +398,47 @@ static inline bool wave600_radio_any_ap_started(struct wave600_radio *radio)
 		return false;
 	for (i = 0; i < WAVE600_MAX_VAPS_PER_RADIO; i++) {
 		if (radio->vaps[i] && radio->vaps[i]->ap_started)
+			return true;
+	}
+	return false;
+}
+
+static inline bool wave600_radio_any_sta_vap(struct wave600_radio *radio)
+{
+	int i;
+
+	if (!radio)
+		return false;
+	for (i = 0; i < WAVE600_MAX_VAPS_PER_RADIO; i++) {
+		if (radio->vaps[i] && wave600_vap_is_sta(radio->vaps[i]))
+			return true;
+	}
+	return false;
+}
+
+static inline bool wave600_radio_any_sta_connected(struct wave600_radio *radio)
+{
+	int i;
+
+	if (!radio)
+		return false;
+	for (i = 0; i < WAVE600_MAX_VAPS_PER_RADIO; i++) {
+		if (radio->vaps[i] && wave600_vap_is_sta(radio->vaps[i]) &&
+		    radio->vaps[i]->num_stations > 0)
+			return true;
+	}
+	return false;
+}
+
+static inline bool wave600_radio_any_active_vap(struct wave600_radio *radio)
+{
+	int i;
+
+	if (!radio)
+		return false;
+	for (i = 0; i < WAVE600_MAX_VAPS_PER_RADIO; i++) {
+		if (radio->vaps[i] &&
+		    (radio->vaps[i]->ap_started || wave600_vap_sta_active(radio->vaps[i])))
 			return true;
 	}
 	return false;
@@ -397,6 +472,8 @@ static inline u32 wave600_radio_total_stations(struct wave600_radio *radio)
 }
 
 int wave600_vap_find_sid(struct wave600_vap *vap, const u8 *mac);
+int wave600_vap_find_tx_sid(struct wave600_vap *vap, const u8 *dest);
+struct wave600_station *wave600_find_tx_sta(struct wave600_vap *vap, const u8 *dest);
 int wave600_cal_init(struct wave600_dev *wdev);
 void wave600_cal_cleanup(struct wave600_dev *wdev);
 int wave600_cfg80211_init(struct wave600_dev *wdev);

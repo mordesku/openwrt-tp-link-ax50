@@ -30,6 +30,7 @@
 #include "wave600_cal.h"
 #include "wave600_umi.h"
 #include "wave600_sta.h"
+#include "wave600_cfg80211.h"
 
 /* ------------------------------------------------------------------ */
 /* cfg80211 operations                                                 */
@@ -73,6 +74,103 @@ static void wave600_reg_notifier(struct wiphy *wiphy, struct regulatory_request 
 
 
 static void wave600_stop_vap_ap(struct wave600_vap *vap);
+static void wave600_cfg80211_stop_sta_locked(struct wave600_vap *vap);
+static void wave600_mlme_rx_work(struct wiphy *wiphy, struct wiphy_work *work);
+static void wave600_auth_timeout_work(struct wiphy *wiphy, struct wiphy_work *work);
+static void wave600_assoc_timeout_work(struct wiphy *wiphy, struct wiphy_work *work);
+
+static int wave600_ensure_vap_ready_locked(struct wave600_vap *vap, bool is_5g,
+					   u8 width, u8 primary_idx)
+{
+	struct wave600_radio *radio = vap->radio;
+	struct wave600_dev *wdev = radio->wdev;
+	bool is_sta = wave600_vap_is_sta(vap);
+	int ret;
+
+	if (is_sta) {
+		if (!(radio->vaps[0] && radio->vaps[0]->vap_added) &&
+		    !radio->master_dummy_added) {
+			ret = wave600_send_add_master_dummy_vap(radio, is_5g);
+			if (ret) {
+				dev_err(wdev->dev, "Radio %u silent master VAP 0 add failed: %d\n",
+					radio->radio_idx, ret);
+				return ret;
+			}
+		}
+
+		if (!vap->vap_added) {
+			ret = wave600_send_vap_db_add(vap);
+			if (ret)
+				return ret;
+			/* Program VSTA VAP MAC address in hardware RX filter before ADD_VAP. */
+			ret = wave600_send_mib_ieee_addr(vap);
+			if (ret)
+				return ret;
+			wave600_diag_mib_readback(vap, W600_MIB_IEEE_ADDRESS,
+						  vap->ndev->dev_addr, ETH_ALEN,
+						  "VSTA IEEE_ADDRESS after SET");
+			ret = wave600_send_add_vap(vap, is_5g, W600_VAP_MODE_VSTA);
+			if (ret)
+				return ret;
+			vap->vap_added = true;
+		}
+	} else {
+		if (vap->vap_id == 0 && radio->master_dummy_added) {
+			ret = wave600_send_remove_master_dummy_vap(radio);
+			if (ret)
+				return ret;
+		}
+
+		if (!vap->vap_added) {
+			ret = wave600_send_vap_db_add(vap);
+			if (ret)
+				return ret;
+
+			if (vap->vap_id == 0) {
+				ret = wave600_send_mib_ieee_addr(vap);
+				if (ret)
+					return ret;
+
+				wave600_diag_mib_readback(vap, W600_MIB_IEEE_ADDRESS,
+							  vap->ndev->dev_addr, ETH_ALEN,
+							  "IEEE_ADDRESS after SET");
+			}
+
+			if (!radio->preactivated) {
+				ret = wave600_send_mib_pre_activate(radio, is_5g,
+								    width, primary_idx);
+				if (ret)
+					return ret;
+				ret = wave600_send_mib_spectrum_mode(radio, width);
+				if (ret)
+					return ret;
+				ret = wave600_send_pre_activate(radio);
+				if (ret)
+					return ret;
+				radio->preactivated = true;
+			}
+
+			ret = wave600_send_add_vap(vap, is_5g, W600_VAP_MODE_AP);
+			if (ret)
+				return ret;
+			vap->vap_added = true;
+		}
+	}
+
+	if (!radio->radio_enabled) {
+		ret = wave600_send_enable_radio(radio, 1);
+		if (ret)
+			return ret;
+		radio->radio_enabled = true;
+
+		wave600_send_he_mu_operation(radio, 1);
+		wave600_send_bf_mode(radio, WAVE600_BF_MODE_NON_BF);
+		wave600_send_txop_mode(radio, WAVE600_GEN6_ALL_STA_SID,
+				       WAVE600_TXOP_MODE_INVALID);
+	}
+
+	return 0;
+}
 
 static int wave600_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *ndev,
 				     struct cfg80211_ap_settings *settings)
@@ -103,7 +201,8 @@ static int wave600_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *nde
 	mutex_lock(&radio->vap_lock);
 
 	is_5g = (radio->radio_idx == 1);
-	any_ap_started = wave600_radio_any_ap_started(radio);
+	any_ap_started = wave600_radio_any_ap_started(radio) ||
+			 wave600_radio_any_sta_connected(radio);
 	if (any_ap_started && radio->ap_channel &&
 	    (radio->ap_channel != chan || radio->ap_width != width ||
 	     radio->ap_primary_idx != primary_idx)) {
@@ -155,75 +254,11 @@ static int wave600_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *nde
 	 *  4. Radio-level ENABLE_RADIO(1) -> HE_MU/BF/TXOP -> TPC -> SET_CHAN
 	 *  5. Per-VAP SET_BEACON_TEMPLATE -> SET_BSS -> SET_WMM_PARAMETERS -> TS_VAP_CONFIGURE
 	 */
-	if (!vap->vap_added) {
-		ret = wave600_send_vap_db_add(vap);
-		if (ret) {
-			dev_err(wdev->dev, "Radio %u VAP %u start_ap: VAP_DB ADD failed: %d\n",
-				radio->radio_idx, vap->vap_id, ret);
-			goto out_unlock;
-		}
-
-		/* Vendor mib_osdep.c:133 / core_config.c:1235: MIB_IEEE_ADDRESS is
-		 * master-VAP only (vap_id == 0); slave VAP BSSIDs go via ADD_VAP. */
-		if (vap->vap_id == 0) {
-			ret = wave600_send_mib_ieee_addr(vap);
-			if (ret) {
-				dev_err(wdev->dev, "Radio %u VAP %u start_ap: MIB_IEEE_ADDRESS failed: %d\n",
-					radio->radio_idx, vap->vap_id, ret);
-				goto out_unlock;
-			}
-
-			wave600_diag_mib_readback(vap, W600_MIB_IEEE_ADDRESS,
-						  vap->ndev->dev_addr, ETH_ALEN,
-						  "IEEE_ADDRESS after SET");
-		}
-
-		if (!radio->preactivated) {
-			ret = wave600_send_mib_pre_activate(radio, is_5g, width, primary_idx);
-			if (ret) {
-				dev_err(wdev->dev, "Radio %u start_ap: MIB_PRE_ACTIVATE failed: %d\n",
-					radio->radio_idx, ret);
-				goto out_unlock;
-			}
-
-			ret = wave600_send_mib_spectrum_mode(radio, width);
-			if (ret) {
-				dev_err(wdev->dev, "Radio %u start_ap: MIB_SPECTRUM_MODE failed: %d\n",
-					radio->radio_idx, ret);
-				goto out_unlock;
-			}
-
-			ret = wave600_send_pre_activate(radio);
-			if (ret) {
-				dev_err(wdev->dev, "Radio %u start_ap: MBSS_PRE_ACTIVATE failed: %d\n",
-					radio->radio_idx, ret);
-				goto out_unlock;
-			}
-			radio->preactivated = true;
-		}
-
-		ret = wave600_send_add_vap(vap, is_5g);
-		if (ret) {
-			dev_err(wdev->dev, "Radio %u VAP %u start_ap: ADD_VAP failed: %d\n",
-				radio->radio_idx, vap->vap_id, ret);
-			goto out_unlock;
-		}
-		vap->vap_added = true;
-	}
-
-	if (!radio->radio_enabled) {
-		ret = wave600_send_enable_radio(radio, 1);
-		if (ret) {
-			dev_err(wdev->dev, "Radio %u start_ap: ENABLE_RADIO failed: %d\n",
-				radio->radio_idx, ret);
-			goto out_unlock;
-		}
-		radio->radio_enabled = true;
-
-		wave600_send_he_mu_operation(radio, 1);
-		wave600_send_bf_mode(radio, WAVE600_BF_MODE_NON_BF);
-		wave600_send_txop_mode(radio, WAVE600_GEN6_ALL_STA_SID,
-				       WAVE600_TXOP_MODE_INVALID);
+	ret = wave600_ensure_vap_ready_locked(vap, is_5g, width, primary_idx);
+	if (ret) {
+		dev_err(wdev->dev, "Radio %u VAP %u start_ap: VAP/radio init failed: %d\n",
+			radio->radio_idx, vap->vap_id, ret);
+		goto out_unlock;
 	}
 
 	if (need_chan_setup) {
@@ -323,7 +358,7 @@ static int wave600_cfg80211_restore_vap(struct wave600_vap *vap)
 		radio->preactivated = true;
 	}
 
-	ret = wave600_send_add_vap(vap, is_5g);
+	ret = wave600_send_add_vap(vap, is_5g, W600_VAP_MODE_AP);
 	if (ret)
 		return ret;
 	vap->vap_added = true;
@@ -420,12 +455,54 @@ int wave600_cfg80211_restore_radio(struct wave600_radio *radio)
 	mutex_lock(&radio->vap_lock);
 	radio->preactivated = false;
 	radio->radio_enabled = false;
+	radio->master_dummy_added = false;
 	radio->last_switch_type = 0;
 
 	for (i = 0; i < WAVE600_MAX_VAPS_PER_RADIO; i++) {
 		struct wave600_vap *vap = radio->vaps[i];
 
-		if (!vap || !vap->ap_started)
+		if (!vap)
+			continue;
+
+		if (wave600_vap_is_sta(vap)) {
+			u8 bssid[ETH_ALEN] = {};
+			bool had_peer = false;
+			int s;
+
+			for (s = 0; s < WAVE600_MAX_STATIONS; s++) {
+				if (vap->stations[s].valid) {
+					ether_addr_copy(bssid, vap->stations[s].mac);
+					had_peer = true;
+					break;
+				}
+			}
+			vap->vap_added = false;
+			vap->sta_bss_ready = false;
+			vap->auth_sid_valid = false;
+			vap->auth_pending = false;
+			vap->is_secure = false;
+			memset(vap->stations, 0, sizeof(vap->stations));
+			vap->num_stations = 0;
+			if (vap->ndev)
+				netif_carrier_off(vap->ndev);
+			if (had_peer && vap->ndev) {
+				struct ieee80211_mgmt deauth;
+
+				memset(&deauth, 0, sizeof(deauth));
+				deauth.frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
+								   IEEE80211_STYPE_DEAUTH);
+				ether_addr_copy(deauth.da, vap->ndev->dev_addr);
+				ether_addr_copy(deauth.sa, bssid);
+				ether_addr_copy(deauth.bssid, bssid);
+				deauth.u.deauth.reason_code = cpu_to_le16(WLAN_REASON_UNSPECIFIED);
+				wave600_cfg80211_queue_mlme(vap, (const u8 *)&deauth,
+							    offsetof(struct ieee80211_mgmt, u.deauth) +
+							    sizeof(deauth.u.deauth));
+			}
+			continue;
+		}
+
+		if (!vap->ap_started)
 			continue;
 
 		ret = wave600_cfg80211_restore_vap(vap);
@@ -492,14 +569,16 @@ static void wave600_stop_vap_ap(struct wave600_vap *vap)
 	memset(&p, 0, sizeof(p));
 	p.vap_id = vap->vap_id;
 
-	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
-				    WAVE600_UM_MAN_STOP_VAP_TRAFFIC_REQ,
-				    WAVE600_MC_MAN_STOP_VAP_TRAFFIC_CFM,
-				    &p, sizeof(p), NULL, 0, 5000,
-				    vap->vap_id);
-	if (ret)
-		dev_err(wdev->dev, "Radio %u VAP %u stop_ap: STOP_VAP_TRAFFIC failed: %d\n",
-			radio->radio_idx, vap->vap_id, ret);
+	if (vap->ap_started) {
+		ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
+					    WAVE600_UM_MAN_STOP_VAP_TRAFFIC_REQ,
+					    WAVE600_MC_MAN_STOP_VAP_TRAFFIC_CFM,
+					    &p, sizeof(p), NULL, 0, 5000,
+					    vap->vap_id);
+		if (ret)
+			dev_err(wdev->dev, "Radio %u VAP %u stop_ap: STOP_VAP_TRAFFIC failed: %d\n",
+				radio->radio_idx, vap->vap_id, ret);
+	}
 
 	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
 				    WAVE600_UM_MAN_REMOVE_VAP_REQ,
@@ -526,22 +605,24 @@ static void wave600_stop_vap_ap(struct wave600_vap *vap)
 	memset(vap->stations, 0, sizeof(vap->stations));
 	vap->num_stations = 0;
 
-	if (!wave600_radio_any_ap_started(radio) &&
+	if (!wave600_radio_any_active_vap(radio) &&
 	    !wave600_radio_any_vap_added(radio) &&
 	    !radio->cac_in_progress) {
-		if (radio->radio_enabled) {
+		if (radio->radio_enabled && !radio->master_dummy_added) {
 			ret = wave600_send_enable_radio(radio, 0);
 			if (ret)
 				dev_warn(wdev->dev, "Radio %u stop_ap: DISABLE_RADIO failed: %d\n",
 					 radio->radio_idx, ret);
 			radio->radio_enabled = false;
 		}
-		radio->preactivated = false;
 		radio->last_switch_type = 0;
 		memset(&radio->chandef, 0, sizeof(radio->chandef));
 		radio->ap_channel = 0;
 		radio->ap_width = 0;
 		radio->ap_freq = 0;
+	} else if (vap->vap_id == 0 && wave600_radio_any_vap_added(radio) &&
+		   !radio->master_dummy_added) {
+		wave600_send_add_master_dummy_vap(radio, radio->radio_idx == 1);
 	}
 }
 
@@ -730,41 +811,9 @@ static int wave600_cfg80211_start_radar_detection(struct wiphy *wiphy,
 		 radio->radio_idx, vap->vap_id, chan, low_chan, primary_idx, width, cac_time_ms);
 
 	mutex_lock(&radio->vap_lock);
-	if (!vap->vap_added) {
-		ret = wave600_send_vap_db_add(vap);
-		if (ret)
-			goto err_unlock;
-		if (vap->vap_id == 0) {
-			ret = wave600_send_mib_ieee_addr(vap);
-			if (ret)
-				goto err_unlock;
-		}
-		if (!radio->preactivated) {
-			ret = wave600_send_mib_pre_activate(radio, true, width, primary_idx);
-			if (ret)
-				goto err_unlock;
-			ret = wave600_send_mib_spectrum_mode(radio, width);
-			if (ret)
-				goto err_unlock;
-			ret = wave600_send_pre_activate(radio);
-			if (ret)
-				goto err_unlock;
-			radio->preactivated = true;
-		}
-		ret = wave600_send_add_vap(vap, true);
-		if (ret)
-			goto err_unlock;
-		vap->vap_added = true;
-	}
-	if (!radio->radio_enabled) {
-		ret = wave600_send_enable_radio(radio, 1);
-		if (ret)
-			goto err_unlock;
-		radio->radio_enabled = true;
-		wave600_send_he_mu_operation(radio, 1);
-		wave600_send_bf_mode(radio, WAVE600_BF_MODE_NON_BF);
-		wave600_send_txop_mode(radio, WAVE600_GEN6_ALL_STA_SID, WAVE600_TXOP_MODE_INVALID);
-	}
+	ret = wave600_ensure_vap_ready_locked(vap, true, width, primary_idx);
+	if (ret)
+		goto err_unlock;
 
 	/* Vendor core_config.c:707-734: avoid resending duplicate SET_CHAN(ST_SCAN)
 	 * for the exact same channel/width (e.g. after CAC abort during boot reload). */
@@ -924,7 +973,8 @@ static void wave600_scan_work(struct work_struct *work)
 	}
 
 	if (radio->scan_chan_idx >= req->n_channels) {
-		if (wave600_radio_any_ap_started(radio) && radio->ap_channel) {
+		if ((wave600_radio_any_ap_started(radio) ||
+		     wave600_radio_any_sta_connected(radio)) && radio->ap_channel) {
 			bool ap_5g = (radio->ap_freq >= 5000);
 
 			wave600_send_tpc_config(radio, radio->ap_channel, ap_5g);
@@ -1040,7 +1090,9 @@ static int wave600_cfg80211_scan(struct wiphy *wiphy,
 	/* Enforce consistent lock hierarchy: vap_lock -> scan_lock (matching stop_ap) */
 	mutex_lock(&radio->vap_lock);
 	mutex_lock(&radio->scan_lock);
-	if (radio->scan_in_progress || radio->cac_in_progress) {
+	if (radio->scan_in_progress || radio->cac_in_progress ||
+	    READ_ONCE(wdev->radios[radio->radio_idx ^ 1].scan_in_progress) ||
+	    READ_ONCE(wdev->radios[radio->radio_idx ^ 1].cac_in_progress)) {
 		mutex_unlock(&radio->scan_lock);
 		mutex_unlock(&radio->vap_lock);
 		return -EBUSY;
@@ -1048,43 +1100,9 @@ static int wave600_cfg80211_scan(struct wiphy *wiphy,
 
 	is_5g = (request->channels[0]->band == NL80211_BAND_5GHZ);
 
-	if (!vap->vap_added) {
-		ret = wave600_send_vap_db_add(vap);
-		if (ret)
-			goto err_unlock;
-		if (vap->vap_id == 0) {
-			ret = wave600_send_mib_ieee_addr(vap);
-			if (ret)
-				goto err_unlock;
-		}
-		if (!radio->preactivated) {
-			ret = wave600_send_mib_pre_activate(radio, is_5g, 0, 0);
-			if (ret)
-				goto err_unlock;
-			ret = wave600_send_mib_spectrum_mode(radio, 0);
-			if (ret)
-				goto err_unlock;
-			ret = wave600_send_pre_activate(radio);
-			if (ret)
-				goto err_unlock;
-			radio->preactivated = true;
-		}
-		ret = wave600_send_add_vap(vap, is_5g);
-		if (ret)
-			goto err_unlock;
-		vap->vap_added = true;
-	}
-
-	if (!radio->radio_enabled) {
-		ret = wave600_send_enable_radio(radio, 1);
-		if (ret)
-			goto err_unlock;
-		radio->radio_enabled = true;
-		wave600_send_he_mu_operation(radio, 1);
-		wave600_send_bf_mode(radio, WAVE600_BF_MODE_NON_BF);
-		wave600_send_txop_mode(radio, WAVE600_GEN6_ALL_STA_SID,
-				       WAVE600_TXOP_MODE_INVALID);
-	}
+	ret = wave600_ensure_vap_ready_locked(vap, is_5g, 0, 0);
+	if (ret)
+		goto err_unlock;
 
 	radio->scan_req = request;
 	radio->scan_vap = vap;
@@ -1115,7 +1133,8 @@ static void wave600_cfg80211_abort_scan_op(struct wiphy *wiphy,
 		mutex_lock(&radio->vap_lock);
 		if (wdev && wdev->state == W600_STATE_RUNNING &&
 		    !atomic_read(&wdev->in_recovery) &&
-		    wave600_radio_any_ap_started(radio) && radio->ap_channel &&
+		    (wave600_radio_any_ap_started(radio) ||
+		     wave600_radio_any_sta_connected(radio)) && radio->ap_channel &&
 		    radio->last_switch_type == W600_SWITCH_TYPE_SCAN) {
 			bool ap_5g = (radio->ap_freq >= 5000);
 
@@ -1136,7 +1155,9 @@ static int wave600_cfg80211_get_channel(struct wiphy *wiphy,
 {
 	struct wave600_radio *radio = wave600_wiphy_to_radio(wiphy);
 
-	if (!radio || !wave600_radio_any_ap_started(radio) || !radio->chandef.chan)
+	if (!radio || !radio->chandef.chan ||
+	    (!wave600_radio_any_ap_started(radio) &&
+	     !wave600_radio_any_sta_connected(radio)))
 		return -EOPNOTSUPP;
 
 	*chandef = radio->chandef;
@@ -1157,10 +1178,20 @@ wave600_alloc_vap(struct wave600_radio *radio, const char *name,
 	int i, ret;
 
 	mutex_lock(&radio->vap_lock);
-	for (i = 0; i < WAVE600_MAX_VAPS_PER_RADIO; i++) {
-		if (!radio->vaps[i]) {
-			vap_id = i;
-			break;
+	if (type == NL80211_IFTYPE_STATION) {
+		/* Vendor reserves VAP 0 for master AP; allocate VSTA slots from top down (7..1). */
+		for (i = WAVE600_MAX_VAPS_PER_RADIO - 1; i >= 1; i--) {
+			if (!radio->vaps[i]) {
+				vap_id = i;
+				break;
+			}
+		}
+	} else {
+		for (i = 0; i < WAVE600_MAX_VAPS_PER_RADIO; i++) {
+			if (!radio->vaps[i]) {
+				vap_id = i;
+				break;
+			}
 		}
 	}
 	if (vap_id < 0) {
@@ -1204,6 +1235,10 @@ wave600_alloc_vap(struct wave600_radio *radio, const char *name,
 	eth_hw_addr_set(ndev, mac);
 
 	spin_lock_init(&vap->beacon_lock);
+	skb_queue_head_init(&vap->mlme_rx_queue);
+	wiphy_work_init(&vap->mlme_rx_work, wave600_mlme_rx_work);
+	wiphy_delayed_work_init(&vap->auth_timeout_work, wave600_auth_timeout_work);
+	wiphy_delayed_work_init(&vap->assoc_timeout_work, wave600_assoc_timeout_work);
 	vap->radio = radio;
 	vap->vap_id = (u8)vap_id;
 	vap->precreated = precreated;
@@ -1267,10 +1302,18 @@ static int wave600_cfg80211_del_virt_intf(struct wiphy *wiphy, struct wireless_d
 	if (!vap)
 		return -ENOENT;
 
-	mutex_lock(&radio->vap_lock);
-	wave600_stop_vap_ap(vap);
-	radio->vaps[vap->vap_id] = NULL;
-	mutex_unlock(&radio->vap_lock);
+	vap->removing = true;
+	if (wave600_vap_is_sta(vap)) {
+		wave600_cfg80211_stop_sta_locked(vap);
+		mutex_lock(&radio->vap_lock);
+		radio->vaps[vap->vap_id] = NULL;
+		mutex_unlock(&radio->vap_lock);
+	} else {
+		mutex_lock(&radio->vap_lock);
+		wave600_stop_vap_ap(vap);
+		radio->vaps[vap->vap_id] = NULL;
+		mutex_unlock(&radio->vap_lock);
+	}
 
 	if (ndev) {
 		wave600_dma_unbind_vap(vap);
@@ -1280,47 +1323,902 @@ static int wave600_cfg80211_del_virt_intf(struct wiphy *wiphy, struct wireless_d
 	return 0;
 }
 
+static void wave600_sta_abort_assoc_locked(struct wave600_vap *vap, bool timeout)
+{
+	struct wave600_radio *radio = vap->radio;
+	struct cfg80211_bss *bss;
+	struct cfg80211_assoc_failure fail = {};
+
+	wiphy_delayed_work_cancel(radio->wiphy, &vap->assoc_timeout_work);
+	bss = vap->assoc_bss;
+	if (!bss)
+		return;
+
+	vap->assoc_bss = NULL;
+	fail.bss[0] = bss;
+	fail.timeout = timeout;
+	if (vap->ndev)
+		cfg80211_assoc_failure(vap->ndev, &fail);
+	cfg80211_put_bss(radio->wiphy, bss);
+}
+
+static void wave600_auth_timeout_work(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct wiphy_delayed_work *dwork = container_of(work, struct wiphy_delayed_work, work);
+	struct wave600_vap *vap = container_of(dwork, struct wave600_vap, auth_timeout_work);
+	u8 bssid[ETH_ALEN];
+
+	if (!vap->auth_pending)
+		return;
+
+	ether_addr_copy(bssid, vap->auth_sid_bssid);
+	vap->auth_pending = false;
+	dev_warn(vap->radio->wdev->dev, "Radio %u VAP %u STA auth timeout with %pM\n",
+		 vap->radio->radio_idx, vap->vap_id, bssid);
+	wave600_vap_sta_disconnect(vap);
+	if (vap->ndev)
+		cfg80211_auth_timeout(vap->ndev, bssid);
+}
+
+static void wave600_assoc_timeout_work(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct wiphy_delayed_work *dwork = container_of(work, struct wiphy_delayed_work, work);
+	struct wave600_vap *vap = container_of(dwork, struct wave600_vap, assoc_timeout_work);
+
+	if (!vap->assoc_bss)
+		return;
+
+	dev_warn(vap->radio->wdev->dev, "Radio %u VAP %u STA assoc timeout with %pM\n",
+		 vap->radio->radio_idx, vap->vap_id, vap->assoc_bss->bssid);
+	wave600_sta_abort_assoc_locked(vap, true);
+	wave600_vap_sta_disconnect(vap);
+}
+
+static void wave600_mlme_rx_work(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct wave600_vap *vap = container_of(work, struct wave600_vap, mlme_rx_work);
+	struct wave600_radio *radio = vap->radio;
+	struct sk_buff *skb;
+
+	while ((skb = skb_dequeue(&vap->mlme_rx_queue)) != NULL) {
+		const struct ieee80211_mgmt *mgmt = (const void *)skb->data;
+		__le16 fc;
+
+		if (!vap->ndev || !wave600_vap_is_sta(vap) ||
+		    skb->len < sizeof(struct ieee80211_hdr_3addr)) {
+			kfree_skb(skb);
+			continue;
+		}
+
+		fc = mgmt->frame_control;
+		if (ieee80211_is_auth(fc) &&
+		    skb->len >= offsetof(struct ieee80211_mgmt, u.auth.variable)) {
+			if (vap->auth_pending &&
+			    ether_addr_equal(mgmt->bssid, vap->auth_sid_bssid)) {
+				u16 status = le16_to_cpu(mgmt->u.auth.status_code);
+
+				dev_dbg(radio->wdev->dev,
+					"Radio %u VAP %u STA auth RX from %pM alg=%u tx=%u status=%u\n",
+					radio->radio_idx, vap->vap_id, mgmt->sa,
+					le16_to_cpu(mgmt->u.auth.auth_alg),
+					le16_to_cpu(mgmt->u.auth.auth_transaction),
+					status);
+				wiphy_delayed_work_cancel(wiphy, &vap->auth_timeout_work);
+				vap->auth_pending = false;
+				if (status != WLAN_STATUS_SUCCESS)
+					wave600_vap_sta_disconnect(vap);
+				cfg80211_rx_mlme_mgmt(vap->ndev, skb->data, skb->len);
+			}
+		} else if ((ieee80211_is_assoc_resp(fc) || ieee80211_is_reassoc_resp(fc)) &&
+			   skb->len >= offsetof(struct ieee80211_mgmt, u.assoc_resp.variable)) {
+			if (vap->assoc_bss &&
+			    ether_addr_equal(mgmt->bssid, vap->assoc_bss->bssid)) {
+				struct cfg80211_bss *bss = vap->assoc_bss;
+				struct cfg80211_rx_assoc_resp_data resp = {};
+				u16 status = le16_to_cpu(mgmt->u.assoc_resp.status_code);
+				u16 aid = le16_to_cpu(mgmt->u.assoc_resp.aid) & 0x3fff;
+
+				dev_info(radio->wdev->dev,
+					 "Radio %u VAP %u STA assoc_resp RX from %pM status=%u aid=%u\n",
+					 radio->radio_idx, vap->vap_id, mgmt->sa, status, aid);
+				wiphy_delayed_work_cancel(wiphy, &vap->assoc_timeout_work);
+				vap->assoc_bss = NULL;
+
+				if (status == WLAN_STATUS_SUCCESS) {
+					struct station_parameters params = {};
+					const u8 *ies = mgmt->u.assoc_resp.variable;
+					size_t ies_len = skb->len -
+						offsetof(struct ieee80211_mgmt, u.assoc_resp.variable);
+					const struct element *elem;
+					const u8 *ie;
+					u8 rates[32];
+					u8 rates_len = 0;
+					int i, ret;
+
+					params.aid = aid;
+					if (vap->sta_use_mfp) {
+						params.sta_flags_mask |= BIT(NL80211_STA_FLAG_MFP);
+						params.sta_flags_set |= BIT(NL80211_STA_FLAG_MFP);
+					}
+					for_each_element(elem, ies, ies_len) {
+						if (elem->id != WLAN_EID_SUPP_RATES &&
+						    elem->id != WLAN_EID_EXT_SUPP_RATES)
+							continue;
+						for (i = 0; i < elem->datalen && rates_len < sizeof(rates); i++)
+							rates[rates_len++] = elem->data[i] & 0x7f;
+					}
+					if (rates_len) {
+						params.link_sta_params.supported_rates = rates;
+						params.link_sta_params.supported_rates_len = rates_len;
+					}
+					ie = cfg80211_find_ie(WLAN_EID_EXT_CAPABILITY, ies, ies_len);
+					if (ie && ie[1] > 0) {
+						params.ext_capab = ie + 2;
+						params.ext_capab_len = ie[1];
+					}
+					ie = cfg80211_find_ie(WLAN_EID_HT_CAPABILITY, ies, ies_len);
+					if (vap->sta_ht_enabled && ie &&
+					    ie[1] >= sizeof(struct ieee80211_ht_cap))
+						params.link_sta_params.ht_capa = (const void *)(ie + 2);
+					ie = cfg80211_find_ie(WLAN_EID_VHT_CAPABILITY, ies, ies_len);
+					if (vap->sta_vht_enabled && ie &&
+					    ie[1] >= sizeof(struct ieee80211_vht_cap))
+						params.link_sta_params.vht_capa = (const void *)(ie + 2);
+					ie = cfg80211_find_ext_ie(WLAN_EID_EXT_HE_CAPABILITY, ies, ies_len);
+					if (vap->sta_he_enabled && ie && ie[1] > 1 &&
+					    ieee80211_he_capa_size_ok(ie + 3, ie[1] - 1)) {
+						params.link_sta_params.he_capa = (const void *)(ie + 3);
+						params.link_sta_params.he_capa_len = ie[1] - 1;
+					}
+
+					ret = wave600_cfg80211_add_station(wiphy, vap->ndev,
+									   bss->bssid, &params);
+					if (ret) {
+						struct cfg80211_assoc_failure fail = {
+							.bss[0] = bss,
+							.timeout = false,
+						};
+
+						dev_warn(radio->wdev->dev,
+							 "Radio %u VAP %u STA_ADD for AP %pM failed: %d\n",
+							 radio->radio_idx, vap->vap_id, bss->bssid, ret);
+						wave600_vap_sta_disconnect(vap);
+						cfg80211_assoc_failure(vap->ndev, &fail);
+						cfg80211_put_bss(wiphy, bss);
+						kfree_skb(skb);
+						continue;
+					}
+					netif_carrier_on(vap->ndev);
+					netif_tx_wake_all_queues(vap->ndev);
+				} else {
+					wave600_vap_sta_disconnect(vap);
+				}
+
+				resp.buf = skb->data;
+				resp.len = skb->len;
+				resp.links[0].bss = bss;
+				resp.links[0].status = status;
+				cfg80211_rx_assoc_resp(vap->ndev, &resp);
+				cfg80211_put_bss(wiphy, bss);
+			}
+		} else if (ieee80211_is_deauth(fc) || ieee80211_is_disassoc(fc)) {
+			wiphy_delayed_work_cancel(wiphy, &vap->auth_timeout_work);
+			vap->auth_pending = false;
+			if (vap->assoc_bss)
+				wave600_sta_abort_assoc_locked(vap, false);
+			wave600_vap_sta_disconnect(vap);
+			cfg80211_rx_mlme_mgmt(vap->ndev, skb->data, skb->len);
+		}
+
+		kfree_skb(skb);
+	}
+}
+
+void wave600_cfg80211_queue_mlme(struct wave600_vap *vap, const u8 *buf, size_t len)
+{
+	struct sk_buff *skb;
+
+	if (!vap || !vap->radio || !vap->radio->wiphy || !buf || !len)
+		return;
+
+	skb = alloc_skb(len, GFP_ATOMIC);
+	if (!skb)
+		return;
+
+	skb_put_data(skb, buf, len);
+	skb_queue_tail(&vap->mlme_rx_queue, skb);
+	wiphy_work_queue(vap->radio->wiphy, &vap->mlme_rx_work);
+}
+
+static void wave600_cfg80211_stop_sta_locked(struct wave600_vap *vap)
+{
+	struct wave600_radio *radio = vap->radio;
+	struct wave600_dev *wdev = radio->wdev;
+	struct {
+		u16 status;
+		u8 vap_id;
+		u8 reserved;
+	} __packed p;
+
+	if (!wave600_vap_is_sta(vap))
+		return;
+
+	if (radio->scan_vap == vap)
+		wave600_cfg80211_abort_scan(radio);
+
+	wiphy_delayed_work_cancel(radio->wiphy, &vap->auth_timeout_work);
+	wiphy_delayed_work_cancel(radio->wiphy, &vap->assoc_timeout_work);
+	wiphy_work_cancel(radio->wiphy, &vap->mlme_rx_work);
+	skb_queue_purge(&vap->mlme_rx_queue);
+	vap->auth_pending = false;
+	if (vap->assoc_bss)
+		wave600_sta_abort_assoc_locked(vap, false);
+
+	mutex_lock(&radio->vap_lock);
+	{
+		bool was_active = vap->sta_bss_ready;
+
+		wave600_vap_sta_disconnect(vap);
+
+		if (vap->vap_added) {
+			if (wdev->state == W600_STATE_RUNNING && !atomic_read(&wdev->in_recovery)) {
+				int ret = 0;
+
+				memset(&p, 0, sizeof(p));
+				p.vap_id = vap->vap_id;
+				if (was_active)
+					ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
+								    WAVE600_UM_MAN_STOP_VAP_TRAFFIC_REQ,
+								    WAVE600_MC_MAN_STOP_VAP_TRAFFIC_CFM,
+								    &p, sizeof(p), NULL, 0, 5000,
+								    vap->vap_id);
+				if (!ret && wdev->state == W600_STATE_RUNNING &&
+				    !atomic_read(&wdev->in_recovery))
+					ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
+								    WAVE600_UM_MAN_REMOVE_VAP_REQ,
+								    WAVE600_MC_MAN_REMOVE_VAP_CFM,
+								    &p, sizeof(p), NULL, 0, 5000,
+								    vap->vap_id);
+				if (!ret && wdev->state == W600_STATE_RUNNING &&
+				    !atomic_read(&wdev->in_recovery))
+					wave600_send_vap_db_del(vap);
+			}
+			vap->vap_added = false;
+		}
+	}
+
+	memset(vap->group_keys, 0, sizeof(vap->group_keys));
+	vap->has_default_group_key = false;
+	vap->default_group_key_idx = 0;
+
+	/*
+	 * Keep the silent master VAP 0 and radio pre-activation intact across
+	 * STA stop/start cycles: repeating MBSS_PRE_ACTIVATE on a live DBDC
+	 * chip while the other radio is active disrupts management RX.
+	 */
+	if (!wave600_radio_any_active_vap(radio) &&
+	    !wave600_radio_any_vap_added(radio) &&
+	    !radio->cac_in_progress) {
+		radio->last_switch_type = 0;
+		memset(&radio->chandef, 0, sizeof(radio->chandef));
+		radio->ap_channel = 0;
+		radio->ap_width = 0;
+		radio->ap_freq = 0;
+	}
+	mutex_unlock(&radio->vap_lock);
+}
+
+void wave600_cfg80211_stop_sta(struct wave600_vap *vap)
+{
+	if (!vap || vap->removing || !vap->radio || !vap->radio->wiphy ||
+	    !wave600_vap_is_sta(vap))
+		return;
+
+	wiphy_lock(vap->radio->wiphy);
+	wave600_cfg80211_stop_sta_locked(vap);
+	wiphy_unlock(vap->radio->wiphy);
+}
+
 static int wave600_cfg80211_auth(struct wiphy *wiphy, struct net_device *ndev,
 				 struct cfg80211_auth_request *req)
 {
-	dev_info(wiphy_dev(wiphy), "cfg80211 op: auth (ndev %s)\n", ndev->name);
-	return -EOPNOTSUPP;
+	struct wave600_vap *vap = wave600_ndev_to_vap(ndev);
+	struct wave600_radio *radio = vap ? vap->radio : wave600_wiphy_to_radio(wiphy);
+	struct wave600_dev *wdev = radio->wdev;
+	struct ieee80211_mgmt *frame;
+	struct cfg80211_chan_def chandef;
+	bool is_5g, has_ap;
+	u8 chan, width, low_chan, primary_idx = 0;
+	u16 auth_alg;
+	size_t len;
+	int ret;
+
+	if (!vap || !wave600_vap_is_sta(vap) || !req || !req->bss || !req->bss->channel)
+		return -EINVAL;
+
+	if (wdev->state != W600_STATE_RUNNING || atomic_read(&wdev->in_recovery))
+		return -EBUSY;
+
+	switch (req->auth_type) {
+	case NL80211_AUTHTYPE_OPEN_SYSTEM:
+		auth_alg = WLAN_AUTH_OPEN;
+		break;
+	case NL80211_AUTHTYPE_SHARED_KEY:
+		auth_alg = WLAN_AUTH_SHARED_KEY;
+		break;
+	case NL80211_AUTHTYPE_SAE:
+		auth_alg = WLAN_AUTH_SAE;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	wave600_cfg80211_abort_scan(radio);
+
+	is_5g = (req->bss->channel->band == NL80211_BAND_5GHZ);
+	cfg80211_chandef_create(&chandef, req->bss->channel, NL80211_CHAN_HT20);
+	ret = wave600_chandef_to_params(radio, &chandef, &chan, &width,
+					&low_chan, &primary_idx);
+	if (ret)
+		return ret;
+
+	mutex_lock(&radio->vap_lock);
+	has_ap = wave600_radio_any_ap_started(radio);
+	if (has_ap && radio->ap_channel && radio->ap_channel != chan) {
+		dev_warn(wdev->dev,
+			 "Radio %u VAP %u STA auth: channel %u conflicts with active AP channel %u\n",
+			 radio->radio_idx, vap->vap_id, chan, radio->ap_channel);
+		mutex_unlock(&radio->vap_lock);
+		return -EBUSY;
+	}
+
+	if (vap->auth_sid_valid && !ether_addr_equal(req->bss->bssid, vap->auth_sid_bssid)) {
+		wiphy_delayed_work_cancel(wiphy, &vap->auth_timeout_work);
+		vap->auth_pending = false;
+		if (vap->assoc_bss)
+			wave600_sta_abort_assoc_locked(vap, false);
+		wave600_vap_sta_disconnect(vap);
+	}
+
+	ret = wave600_ensure_vap_ready_locked(vap, is_5g, width, primary_idx);
+	if (ret)
+		goto err_unlock;
+
+	/* Vendor mac80211 requests the AP SID before channel/BSS auth setup. */
+	if (!vap->auth_sid_valid) {
+		struct wave600_umi_request_sid sid_req = {};
+		struct wave600_umi_request_sid sid_cfm = {};
+
+		ether_addr_copy(sid_req.addr, req->bss->bssid);
+		ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
+					    WAVE600_UM_MAN_REQUEST_SID_REQ,
+					    WAVE600_MC_MAN_REQUEST_SID_CFM,
+					    &sid_req, sizeof(sid_req),
+					    &sid_cfm, sizeof(sid_cfm), 2000,
+					    vap->vap_id);
+		if (ret || sid_cfm.status) {
+			dev_warn(wdev->dev, "Radio %u VAP %u STA pre-auth REQUEST_SID failed: ret=%d status=%u\n",
+				 radio->radio_idx, vap->vap_id, ret, ret ? 0 : sid_cfm.status);
+			ret = ret ? ret : -EIO;
+			goto err_unlock;
+		}
+		vap->auth_sid = le16_to_cpu(sid_cfm.sid);
+		ether_addr_copy(vap->auth_sid_bssid, req->bss->bssid);
+		vap->auth_sid_valid = true;
+		dev_dbg(wdev->dev, "Radio %u VAP %u STA auth peer %pM SID %u\n",
+			radio->radio_idx, vap->vap_id, req->bss->bssid, vap->auth_sid);
+	}
+
+	if (!has_ap &&
+	    (radio->last_switch_type != W600_SWITCH_TYPE_NORMAL ||
+	     radio->ap_channel != chan || radio->ap_width != width)) {
+		wave600_send_tpc_config(radio, chan, is_5g);
+		wave600_send_tpc_ant_params(radio, chan, is_5g);
+		ret = wave600_send_set_chan(radio, low_chan, width, primary_idx,
+					    W600_SWITCH_TYPE_NORMAL, 0);
+		if (ret)
+			goto err_unlock;
+		radio->ap_channel = chan;
+		radio->ap_width = width;
+		radio->ap_freq = req->bss->channel->center_freq;
+		radio->ap_low_chan = low_chan;
+		radio->ap_primary_idx = primary_idx;
+		radio->last_switch_type = W600_SWITCH_TYPE_NORMAL;
+		radio->chandef = chandef;
+	}
+
+	if (!vap->sta_bss_ready) {
+		ret = wave600_send_set_sta_bss(vap, req->bss);
+		if (ret)
+			goto err_unlock;
+
+		ret = wave600_send_sta_beacon_interval(vap, req->bss->beacon_interval);
+		if (ret)
+			dev_warn(wdev->dev, "Radio %u VAP %u STA SET_BEACON_INTERVAL failed: %d\n",
+				 radio->radio_idx, vap->vap_id, ret);
+
+		ret = wave600_send_set_wmm_params(vap);
+		if (ret)
+			goto err_unlock;
+
+		ret = wave600_send_ts_vap_configure(vap, 1, 1, 64);
+		if (ret)
+			dev_warn(wdev->dev, "Radio %u VAP %u STA TS_VAP_CONFIGURE failed: %d\n",
+				 radio->radio_idx, vap->vap_id, ret);
+
+		vap->sta_bss_ready = true;
+		dev_info(wdev->dev, "Radio %u VAP %u STA BSS configured for %pM (ch %u)\n",
+			 radio->radio_idx, vap->vap_id, req->bss->bssid, chan);
+	}
+	mutex_unlock(&radio->vap_lock);
+
+	if (req->auth_data && req->auth_data_len) {
+		len = offsetof(struct ieee80211_mgmt, u.auth.auth_transaction) +
+		      req->auth_data_len + req->ie_len;
+	} else {
+		len = offsetof(struct ieee80211_mgmt, u.auth.variable) + req->ie_len;
+	}
+	if (len > WAVE600_DMA_MGMT_BUF_SIZE)
+		return -EMSGSIZE;
+
+	frame = kzalloc(len, GFP_KERNEL);
+	if (!frame)
+		return -ENOMEM;
+
+	frame->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | IEEE80211_STYPE_AUTH);
+	ether_addr_copy(frame->da, req->bss->bssid);
+	ether_addr_copy(frame->sa, ndev->dev_addr);
+	ether_addr_copy(frame->bssid, req->bss->bssid);
+	frame->u.auth.auth_alg = cpu_to_le16(auth_alg);
+
+	if (req->auth_data && req->auth_data_len) {
+		u8 *pos = (u8 *)&frame->u.auth.auth_transaction;
+
+		memcpy(pos, req->auth_data, req->auth_data_len);
+		pos += req->auth_data_len;
+		if (req->ie && req->ie_len)
+			memcpy(pos, req->ie, req->ie_len);
+	} else {
+		frame->u.auth.auth_transaction = cpu_to_le16(1);
+		frame->u.auth.status_code = cpu_to_le16(0);
+		if (req->ie && req->ie_len)
+			memcpy(frame->u.auth.variable, req->ie, req->ie_len);
+	}
+
+	vap->auth_pending = true;
+	wiphy_delayed_work_queue(wiphy, &vap->auth_timeout_work, msecs_to_jiffies(5000));
+	ret = wave600_dma_mgmt_tx(vap, (const u8 *)frame, len);
+	kfree(frame);
+	if (ret) {
+		wiphy_delayed_work_cancel(wiphy, &vap->auth_timeout_work);
+		vap->auth_pending = false;
+	}
+	return ret;
+
+err_unlock:
+	mutex_unlock(&radio->vap_lock);
+	return ret;
 }
 
 static int wave600_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev,
 				  struct cfg80211_assoc_request *req)
 {
-	dev_info(wiphy_dev(wiphy), "cfg80211 op: assoc (ndev %s)\n", ndev->name);
-	return -EOPNOTSUPP;
+	struct wave600_vap *vap = wave600_ndev_to_vap(ndev);
+	struct wave600_radio *radio = vap ? vap->radio : wave600_wiphy_to_radio(wiphy);
+	struct wave600_dev *wdev = radio->wdev;
+	struct ieee80211_mgmt *frame;
+	struct ieee80211_supported_band *sband;
+	const struct cfg80211_bss_ies *ies;
+	const struct ieee80211_sta_he_cap *he;
+	struct ieee80211_ht_cap ht_cap = {};
+	struct ieee80211_vht_cap vht_cap = {};
+	struct cfg80211_chan_def chandef;
+	u8 ssid_buf[IEEE80211_MAX_SSID_LEN];
+	u8 ssid_len = 0;
+	u8 he_data[sizeof(struct ieee80211_he_cap_elem) + 8];
+	size_t he_data_len = 0;
+	const u8 *ssid_ie, *ht_op, *vht_op;
+	bool is_2g, is_reassoc, ht40_allowed, has_ap;
+	bool ht_enabled = false, vht_enabled = false, he_enabled = false;
+	bool add_ht = false, add_vht = false, add_he = false, add_wmm = false;
+	bool use_160 = false;
+	u8 chan_num, width, low_chan, primary_idx = 0;
+	u8 *pos;
+	static const u8 rates_5g[8] = { 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
+	static const u8 rates_2g[8] = { 0x82, 0x84, 0x8b, 0x96, 12, 18, 24, 36 };
+	static const u8 ext_rates_2g[4] = { 48, 72, 96, 108 };
+	static const u8 wmm_info[9] = { 0xdd, 0x07, 0x00, 0x50, 0xf2, 0x02, 0x00, 0x01, 0x00 };
+	size_t len, cap_idx;
+	int ret;
+
+	if (!vap || !wave600_vap_is_sta(vap) || !req || !req->bss || !req->bss->channel)
+		return -EINVAL;
+
+	if (wdev->state != W600_STATE_RUNNING || atomic_read(&wdev->in_recovery))
+		return -EBUSY;
+
+	if (!vap->auth_sid_valid || vap->assoc_bss ||
+	    !ether_addr_equal(req->bss->bssid, vap->auth_sid_bssid))
+		return -EINVAL;
+
+	is_2g = (req->bss->channel->band == NL80211_BAND_2GHZ);
+	is_reassoc = (req->prev_bssid != NULL);
+	sband = wiphy->bands[req->bss->channel->band];
+	he = sband ? ieee80211_get_he_iftype_cap(sband, NL80211_IFTYPE_STATION) : NULL;
+	ht40_allowed = sband && (sband->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) &&
+		(!(le16_to_cpu(req->ht_capa_mask.cap_info) & IEEE80211_HT_CAP_SUP_WIDTH_20_40) ||
+		 (le16_to_cpu(req->ht_capa.cap_info) & IEEE80211_HT_CAP_SUP_WIDTH_20_40));
+
+	cfg80211_chandef_create(&chandef, req->bss->channel, NL80211_CHAN_HT20);
+
+	rcu_read_lock();
+	ies = rcu_dereference(req->bss->ies);
+	if (ies) {
+		ssid_ie = cfg80211_find_ie(WLAN_EID_SSID, ies->data, ies->len);
+		if (ssid_ie && ssid_ie[1] <= IEEE80211_MAX_SSID_LEN) {
+			ssid_len = ssid_ie[1];
+			memcpy(ssid_buf, ssid_ie + 2, ssid_len);
+		}
+		if (sband && sband->ht_cap.ht_supported &&
+		    !(req->flags & ASSOC_REQ_DISABLE_HT) &&
+		    cfg80211_find_ie(WLAN_EID_HT_CAPABILITY, ies->data, ies->len))
+			ht_enabled = true;
+		if (cfg80211_find_vendor_ie(0x0050f2, 2, ies->data, ies->len))
+			add_wmm = !cfg80211_find_vendor_ie(0x0050f2, 2, req->ie, req->ie_len);
+		if (ht_enabled && !is_2g && sband && sband->vht_cap.vht_supported &&
+		    !(req->flags & ASSOC_REQ_DISABLE_VHT) &&
+		    cfg80211_find_ie(WLAN_EID_VHT_CAPABILITY, ies->data, ies->len))
+			vht_enabled = true;
+
+		/* Derive AP operating bandwidth (20 / 40 / 80 / 160 MHz) */
+		ht_op = cfg80211_find_ie(WLAN_EID_HT_OPERATION, ies->data, ies->len);
+		if (ht_enabled && ht_op && ht_op[1] >= sizeof(struct ieee80211_ht_operation) &&
+		    ht40_allowed) {
+			const struct ieee80211_ht_operation *op = (const void *)(ht_op + 2);
+			u8 secondary = op->ht_param & IEEE80211_HT_PARAM_CHA_SEC_OFFSET;
+
+			if ((op->ht_param & IEEE80211_HT_PARAM_CHAN_WIDTH_ANY) &&
+			    (secondary == IEEE80211_HT_PARAM_CHA_SEC_ABOVE ||
+			     secondary == IEEE80211_HT_PARAM_CHA_SEC_BELOW)) {
+				chandef.width = NL80211_CHAN_WIDTH_40;
+				chandef.center_freq1 = chandef.chan->center_freq +
+					(secondary == IEEE80211_HT_PARAM_CHA_SEC_ABOVE ? 10 : -10);
+			}
+		}
+
+		vht_op = cfg80211_find_ie(WLAN_EID_VHT_OPERATION, ies->data, ies->len);
+		if (vht_enabled && vht_op && vht_op[1] >= sizeof(struct ieee80211_vht_operation) &&
+		    ht40_allowed) {
+			const struct ieee80211_vht_operation *op = (const void *)(vht_op + 2);
+			bool band_160 = !!(sband->vht_cap.cap & IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160MHZ);
+
+			if (op->chan_width == IEEE80211_VHT_CHANWIDTH_80MHZ &&
+			    op->center_freq_seg0_idx) {
+				struct cfg80211_chan_def c80 = chandef;
+
+				c80.width = NL80211_CHAN_WIDTH_80;
+				c80.center_freq1 = ieee80211_channel_to_frequency(
+					op->center_freq_seg0_idx, NL80211_BAND_5GHZ);
+				if (cfg80211_chandef_valid(&c80) &&
+				    cfg80211_chandef_usable(wiphy, &c80, IEEE80211_CHAN_DISABLED))
+					chandef = c80;
+
+				/* IEEE 802.11-2016 revised 160 MHz VHT Operation encoding */
+				if (band_160 && op->center_freq_seg1_idx &&
+				    abs((int)op->center_freq_seg1_idx - (int)op->center_freq_seg0_idx) == 8) {
+					struct cfg80211_chan_def c160 = chandef;
+
+					c160.width = NL80211_CHAN_WIDTH_160;
+					c160.center_freq1 = ieee80211_channel_to_frequency(
+						op->center_freq_seg1_idx, NL80211_BAND_5GHZ);
+					if (cfg80211_chandef_valid(&c160) &&
+					    cfg80211_chandef_usable(wiphy, &c160, IEEE80211_CHAN_DISABLED))
+						chandef = c160;
+				}
+			} else if (band_160 &&
+				   op->chan_width == IEEE80211_VHT_CHANWIDTH_160MHZ &&
+				   op->center_freq_seg0_idx) {
+				struct cfg80211_chan_def c160 = chandef;
+
+				c160.width = NL80211_CHAN_WIDTH_160;
+				c160.center_freq1 = ieee80211_channel_to_frequency(
+					op->center_freq_seg0_idx, NL80211_BAND_5GHZ);
+				if (cfg80211_chandef_valid(&c160) &&
+				    cfg80211_chandef_usable(wiphy, &c160, IEEE80211_CHAN_DISABLED))
+					chandef = c160;
+			}
+		}
+
+		if (!cfg80211_chandef_valid(&chandef) ||
+		    !cfg80211_chandef_usable(wiphy, &chandef, IEEE80211_CHAN_DISABLED))
+			cfg80211_chandef_create(&chandef, req->bss->channel, NL80211_CHAN_HT20);
+
+		/* Respect active coexisting AP channel width on the same radio */
+		has_ap = wave600_radio_any_ap_started(radio);
+		if (has_ap && radio->chandef.chan)
+			chandef = radio->chandef;
+
+		use_160 = (!is_2g && chandef.width == NL80211_CHAN_WIDTH_160);
+
+		if (ht_enabled && he && he->has_he && !(req->flags & ASSOC_REQ_DISABLE_HE)) {
+			const u8 *ap_he = cfg80211_find_ext_ie(WLAN_EID_EXT_HE_CAPABILITY,
+							       ies->data, ies->len);
+
+			if (ap_he && ap_he[1] > 1 &&
+			    ieee80211_he_capa_size_ok(ap_he + 3, ap_he[1] - 1)) {
+				struct ieee80211_he_cap_elem elem = he->he_cap_elem;
+
+				elem.phy_cap_info[0] &=
+					~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G;
+				if (!use_160)
+					elem.phy_cap_info[0] &=
+						~IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G;
+				elem.phy_cap_info[6] &= ~IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT;
+				memcpy(he_data, &elem, sizeof(elem));
+				memcpy(he_data + sizeof(elem), &he->he_mcs_nss_supp.rx_mcs_80, 2);
+				memcpy(he_data + sizeof(elem) + 2, &he->he_mcs_nss_supp.tx_mcs_80, 2);
+				he_data_len = sizeof(elem) + 4;
+				if (use_160 &&
+				    (elem.phy_cap_info[0] &
+				     IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G)) {
+					memcpy(he_data + sizeof(elem) + 4,
+					       &he->he_mcs_nss_supp.rx_mcs_160, 2);
+					memcpy(he_data + sizeof(elem) + 6,
+					       &he->he_mcs_nss_supp.tx_mcs_160, 2);
+					he_data_len = sizeof(elem) + 8;
+				}
+				he_enabled = true;
+				add_he = !cfg80211_find_ext_ie(WLAN_EID_EXT_HE_CAPABILITY,
+							       req->ie, req->ie_len);
+			}
+		}
+
+		if (vht_enabled && !cfg80211_find_ie(WLAN_EID_VHT_CAPABILITY, req->ie, req->ie_len)) {
+			u32 vht_mask = sband->vht_cap.cap;
+
+			if (!use_160)
+				vht_mask &= ~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK |
+					      IEEE80211_VHT_CAP_SHORT_GI_160);
+			vht_cap.vht_cap_info = cpu_to_le32(vht_mask);
+			vht_cap.supp_mcs = sband->vht_cap.vht_mcs;
+			for (cap_idx = 0; cap_idx < sizeof(vht_cap); cap_idx++) {
+				u8 *cap = (u8 *)&vht_cap;
+				const u8 *mask = (const u8 *)&req->vht_capa_mask;
+				const u8 *override = (const u8 *)&req->vht_capa;
+
+				cap[cap_idx] = (cap[cap_idx] & ~mask[cap_idx]) |
+					(override[cap_idx] & mask[cap_idx]);
+			}
+			vht_cap.vht_cap_info &= cpu_to_le32(vht_mask);
+			vht_cap.supp_mcs.rx_mcs_map |= cpu_to_le16(0xfff0);
+			vht_cap.supp_mcs.tx_mcs_map |= cpu_to_le16(0xfff0);
+			add_vht = true;
+		}
+
+		if (ht_enabled && !cfg80211_find_ie(WLAN_EID_HT_CAPABILITY, req->ie, req->ie_len)) {
+			ht_cap.cap_info = cpu_to_le16((sband->ht_cap.cap |
+				IEEE80211_HT_CAP_SM_PS) &
+				~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_40 |
+				  IEEE80211_HT_CAP_DSSSCCK40));
+			if (chandef.width != NL80211_CHAN_WIDTH_20)
+				ht_cap.cap_info |= cpu_to_le16(sband->ht_cap.cap &
+					(IEEE80211_HT_CAP_SUP_WIDTH_20_40 | IEEE80211_HT_CAP_SGI_40 |
+					 IEEE80211_HT_CAP_DSSSCCK40));
+			ht_cap.ampdu_params_info = sband->ht_cap.ampdu_factor |
+				(sband->ht_cap.ampdu_density << 2);
+			ht_cap.mcs = sband->ht_cap.mcs;
+			ht_cap.mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
+			for (cap_idx = 0; cap_idx < sizeof(ht_cap); cap_idx++) {
+				u8 *cap = (u8 *)&ht_cap;
+				const u8 *mask = (const u8 *)&req->ht_capa_mask;
+				const u8 *override = (const u8 *)&req->ht_capa;
+
+				cap[cap_idx] = (cap[cap_idx] & ~mask[cap_idx]) |
+					(override[cap_idx] & mask[cap_idx]);
+			}
+			ht_cap.cap_info &= cpu_to_le16(sband->ht_cap.cap | IEEE80211_HT_CAP_SM_PS);
+			if (chandef.width == NL80211_CHAN_WIDTH_20)
+				ht_cap.cap_info &= cpu_to_le16(~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+					IEEE80211_HT_CAP_SGI_40 | IEEE80211_HT_CAP_DSSSCCK40));
+			for (cap_idx = 0; cap_idx < sizeof(ht_cap.mcs.rx_mask); cap_idx++)
+				ht_cap.mcs.rx_mask[cap_idx] &= sband->ht_cap.mcs.rx_mask[cap_idx];
+			add_ht = true;
+		}
+	}
+	rcu_read_unlock();
+
+	len = (is_reassoc ? offsetof(struct ieee80211_mgmt, u.reassoc_req.variable) :
+			    offsetof(struct ieee80211_mgmt, u.assoc_req.variable)) +
+	      2 + ssid_len + 10 + req->ie_len +
+	      (add_ht ? 2 + sizeof(ht_cap) : 0) +
+	      (add_vht ? 2 + sizeof(vht_cap) : 0) +
+	      (add_he ? 3 + he_data_len : 0) +
+	      (add_wmm ? sizeof(wmm_info) : 0) +
+	      (is_2g ? 2 + sizeof(ext_rates_2g) : 0);
+	if (len > WAVE600_DMA_MGMT_BUF_SIZE)
+		return -EMSGSIZE;
+
+	frame = kzalloc(len, GFP_KERNEL);
+	if (!frame)
+		return -ENOMEM;
+
+	frame->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT |
+		(is_reassoc ? IEEE80211_STYPE_REASSOC_REQ : IEEE80211_STYPE_ASSOC_REQ));
+	ether_addr_copy(frame->da, req->bss->bssid);
+	ether_addr_copy(frame->sa, ndev->dev_addr);
+	ether_addr_copy(frame->bssid, req->bss->bssid);
+
+	vap->is_secure = (req->crypto.n_ciphers_pairwise > 0);
+	vap->sta_use_mfp = req->use_mfp;
+	vap->sta_ht_enabled = ht_enabled;
+	vap->sta_vht_enabled = vht_enabled;
+	vap->sta_he_enabled = he_enabled;
+
+	{
+		__le16 capab = cpu_to_le16(WLAN_CAPABILITY_ESS |
+					   WLAN_CAPABILITY_SHORT_SLOT_TIME |
+					   (vap->is_secure ? WLAN_CAPABILITY_PRIVACY : 0));
+
+		if (is_reassoc) {
+			frame->u.reassoc_req.capab_info = capab;
+			frame->u.reassoc_req.listen_interval = cpu_to_le16(1);
+			ether_addr_copy(frame->u.reassoc_req.current_ap, req->prev_bssid);
+			pos = frame->u.reassoc_req.variable;
+		} else {
+			frame->u.assoc_req.capab_info = capab;
+			frame->u.assoc_req.listen_interval = cpu_to_le16(1);
+			pos = frame->u.assoc_req.variable;
+		}
+	}
+
+	*pos++ = WLAN_EID_SSID;
+	*pos++ = ssid_len;
+	if (ssid_len) {
+		memcpy(pos, ssid_buf, ssid_len);
+		pos += ssid_len;
+	}
+	*pos++ = WLAN_EID_SUPP_RATES;
+	*pos++ = 8;
+	memcpy(pos, is_2g ? rates_2g : rates_5g, 8);
+	pos += 8;
+	if (is_2g) {
+		*pos++ = WLAN_EID_EXT_SUPP_RATES;
+		*pos++ = sizeof(ext_rates_2g);
+		memcpy(pos, ext_rates_2g, sizeof(ext_rates_2g));
+		pos += sizeof(ext_rates_2g);
+	}
+	if (req->ie && req->ie_len) {
+		memcpy(pos, req->ie, req->ie_len);
+		pos += req->ie_len;
+	}
+	if (add_ht) {
+		*pos++ = WLAN_EID_HT_CAPABILITY;
+		*pos++ = sizeof(ht_cap);
+		memcpy(pos, &ht_cap, sizeof(ht_cap));
+		pos += sizeof(ht_cap);
+	}
+	if (add_vht) {
+		*pos++ = WLAN_EID_VHT_CAPABILITY;
+		*pos++ = sizeof(vht_cap);
+		memcpy(pos, &vht_cap, sizeof(vht_cap));
+		pos += sizeof(vht_cap);
+	}
+	if (add_he) {
+		*pos++ = WLAN_EID_EXTENSION;
+		*pos++ = (u8)(1 + he_data_len);
+		*pos++ = WLAN_EID_EXT_HE_CAPABILITY;
+		memcpy(pos, he_data, he_data_len);
+		pos += he_data_len;
+	}
+	if (add_wmm)
+		memcpy(pos, wmm_info, sizeof(wmm_info));
+
+	mutex_lock(&radio->vap_lock);
+	if (!wave600_radio_any_ap_started(radio)) {
+		ret = wave600_chandef_to_params(radio, &chandef, &chan_num, &width,
+						&low_chan, &primary_idx);
+		if (!ret)
+			ret = wave600_send_set_chan(radio, low_chan, width, primary_idx,
+						    W600_SWITCH_TYPE_NORMAL, 0);
+		if (ret) {
+			mutex_unlock(&radio->vap_lock);
+			kfree(frame);
+			return ret;
+		}
+		radio->ap_channel = chan_num;
+		radio->ap_width = width;
+		radio->ap_freq = chandef.chan->center_freq;
+		radio->ap_low_chan = low_chan;
+		radio->ap_primary_idx = primary_idx;
+		radio->last_switch_type = W600_SWITCH_TYPE_NORMAL;
+		radio->chandef = chandef;
+		dev_info(wdev->dev,
+			 "Radio %u VAP %u STA channel: primary=%u width=%u center=%u HT=%u VHT=%u HE=%u\n",
+			 radio->radio_idx, vap->vap_id, chan_num, width,
+			 chandef.center_freq1, ht_enabled, vht_enabled, he_enabled);
+	}
+	mutex_unlock(&radio->vap_lock);
+
+	cfg80211_ref_bss(wiphy, req->bss);
+	vap->assoc_bss = req->bss;
+	wiphy_delayed_work_queue(wiphy, &vap->assoc_timeout_work, msecs_to_jiffies(5000));
+	ret = wave600_dma_mgmt_tx(vap, (const u8 *)frame, len);
+	kfree(frame);
+	if (ret) {
+		wiphy_delayed_work_cancel(wiphy, &vap->assoc_timeout_work);
+		vap->assoc_bss = NULL;
+		cfg80211_put_bss(wiphy, req->bss);
+	}
+	return ret;
+}
+
+static int wave600_sta_send_deauth_disassoc(struct wiphy *wiphy,
+					    struct net_device *ndev,
+					    u16 stype, const u8 *bssid,
+					    u16 reason_code,
+					    const u8 *ie, size_t ie_len,
+					    bool local_state_change)
+{
+	struct wave600_vap *vap = wave600_ndev_to_vap(ndev);
+	struct ieee80211_mgmt *frame;
+	size_t len;
+
+	if (!vap || !wave600_vap_is_sta(vap) || !bssid)
+		return -EINVAL;
+
+	wiphy_delayed_work_cancel(wiphy, &vap->auth_timeout_work);
+	vap->auth_pending = false;
+	if (vap->assoc_bss)
+		wave600_sta_abort_assoc_locked(vap, false);
+
+	len = offsetof(struct ieee80211_mgmt, u.deauth) +
+	      sizeof(frame->u.deauth) + ie_len;
+	if (len > WAVE600_DMA_MGMT_BUF_SIZE)
+		return -EMSGSIZE;
+
+	frame = kzalloc(len, GFP_KERNEL);
+	if (!frame)
+		return -ENOMEM;
+
+	frame->frame_control = cpu_to_le16(IEEE80211_FTYPE_MGMT | stype);
+	ether_addr_copy(frame->da, bssid);
+	ether_addr_copy(frame->sa, ndev->dev_addr);
+	ether_addr_copy(frame->bssid, bssid);
+	frame->u.deauth.reason_code = cpu_to_le16(reason_code);
+	if (ie && ie_len)
+		memcpy((u8 *)&frame->u.deauth + sizeof(frame->u.deauth), ie, ie_len);
+
+	if (!local_state_change && wave600_vap_sta_active(vap))
+		wave600_dma_mgmt_tx(vap, (const u8 *)frame, len);
+
+	wave600_vap_sta_disconnect(vap);
+	cfg80211_tx_mlme_mgmt(ndev, (const u8 *)frame, len, false);
+	kfree(frame);
+	return 0;
 }
 
 static int wave600_cfg80211_deauth(struct wiphy *wiphy, struct net_device *ndev,
-				  struct cfg80211_deauth_request *req)
+				   struct cfg80211_deauth_request *req)
 {
-	dev_info(wiphy_dev(wiphy), "cfg80211 op: deauth (ndev %s)\n", ndev->name);
-	return -EOPNOTSUPP;
+	if (!req)
+		return -EINVAL;
+
+	return wave600_sta_send_deauth_disassoc(wiphy, ndev, IEEE80211_STYPE_DEAUTH,
+						req->bssid, req->reason_code,
+						req->ie, req->ie_len,
+						req->local_state_change);
 }
 
 static int wave600_cfg80211_disassoc(struct wiphy *wiphy, struct net_device *ndev,
 				     struct cfg80211_disassoc_request *req)
 {
-	dev_info(wiphy_dev(wiphy), "cfg80211 op: disassoc (ndev %s)\n", ndev->name);
-	return -EOPNOTSUPP;
-}
+	if (!req)
+		return -EINVAL;
 
-static int wave600_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
-				    struct cfg80211_connect_params *sme)
-{
-	dev_info(wiphy_dev(wiphy), "cfg80211 op: connect (ndev %s)\n", ndev->name);
-	return -EOPNOTSUPP;
-}
-
-static int wave600_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *ndev,
-				       u16 reason_code)
-{
-	dev_info(wiphy_dev(wiphy), "cfg80211 op: disconnect (ndev %s, reason %u)\n",
-		 ndev->name, reason_code);
-	return -EOPNOTSUPP;
+	return wave600_sta_send_deauth_disassoc(wiphy, ndev, IEEE80211_STYPE_DISASSOC,
+						req->ap_addr, req->reason_code,
+						req->ie, req->ie_len,
+						req->local_state_change);
 }
 
 static int wave600_cfg80211_change_virt_intf(struct wiphy *wiphy,
@@ -1328,19 +2226,53 @@ static int wave600_cfg80211_change_virt_intf(struct wiphy *wiphy,
 					     enum nl80211_iftype type,
 					     struct vif_params *params)
 {
+	struct wave600_vap *vap = wave600_ndev_to_vap(ndev);
+	struct wave600_radio *radio = vap ? vap->radio : wave600_wiphy_to_radio(wiphy);
+	int i, new_id = -1;
+
 	dev_info(wiphy_dev(wiphy), "cfg80211 op: change_virtual_intf (ndev %s -> type %d)\n",
 		 ndev->name, type);
 
-	/* Support switching between AP and STATION (e.g. during netifd setup/teardown) */
-	if (type == NL80211_IFTYPE_AP || type == NL80211_IFTYPE_STATION) {
-		if (ndev->ieee80211_ptr)
-			ndev->ieee80211_ptr->iftype = type;
-		return 0;
+	if (type != NL80211_IFTYPE_AP && type != NL80211_IFTYPE_STATION) {
+		dev_info(wiphy_dev(wiphy), "change_virtual_intf: type %d not supported\n",
+			 type);
+		return -EOPNOTSUPP;
 	}
 
-	dev_info(wiphy_dev(wiphy), "change_virtual_intf: type %d not supported\n",
-		 type);
-	return -EOPNOTSUPP;
+	if (!vap)
+		return -ENODEV;
+
+	if (ndev->ieee80211_ptr && ndev->ieee80211_ptr->iftype == type)
+		return 0;
+
+	if (vap->ap_started || vap->vap_added)
+		return -EBUSY;
+
+	mutex_lock(&radio->vap_lock);
+	if (type == NL80211_IFTYPE_STATION && vap->vap_id == 0) {
+		/* Keep VAP 0 reserved for master AP; re-slot STA to highest free slot (7..1). */
+		for (i = WAVE600_MAX_VAPS_PER_RADIO - 1; i >= 1; i--) {
+			if (!radio->vaps[i]) {
+				new_id = i;
+				break;
+			}
+		}
+		if (new_id < 0) {
+			mutex_unlock(&radio->vap_lock);
+			return -ENOSPC;
+		}
+		radio->vaps[vap->vap_id] = NULL;
+		vap->vap_id = (u8)new_id;
+		radio->vaps[new_id] = vap;
+	} else if (type == NL80211_IFTYPE_AP && vap->vap_id != 0 && !radio->vaps[0]) {
+		radio->vaps[vap->vap_id] = NULL;
+		vap->vap_id = 0;
+		radio->vaps[0] = vap;
+	}
+	if (ndev->ieee80211_ptr)
+		ndev->ieee80211_ptr->iftype = type;
+	mutex_unlock(&radio->vap_lock);
+	return 0;
 }
 
 static int wave600_cfg80211_mgmt_tx(struct wiphy *wiphy,
@@ -1356,7 +2288,7 @@ static int wave600_cfg80211_mgmt_tx(struct wiphy *wiphy,
 
 	*cookie = ++vap->mgmt_tx_cookie;
 
-	if (!vap->ap_started) {
+	if (!vap->ap_started && !wave600_vap_sta_active(vap)) {
 		cfg80211_mgmt_tx_status(wdev_net, *cookie, params->buf, params->len, false, GFP_KERNEL);
 		return 0;
 	}
@@ -1687,6 +2619,17 @@ static const struct ieee80211_txrx_stypes wave600_mgmt_stypes[NUM_NL80211_IFTYPE
 		      BIT(IEEE80211_STYPE_DEAUTH >> 4) |
 		      BIT(IEEE80211_STYPE_ACTION >> 4),
 	},
+	[NL80211_IFTYPE_STATION] = {
+		.tx = 0xffff,
+		.rx = BIT(IEEE80211_STYPE_ASSOC_RESP >> 4) |
+		      BIT(IEEE80211_STYPE_REASSOC_RESP >> 4) |
+		      BIT(IEEE80211_STYPE_PROBE_RESP >> 4) |
+		      BIT(IEEE80211_STYPE_BEACON >> 4) |
+		      BIT(IEEE80211_STYPE_DISASSOC >> 4) |
+		      BIT(IEEE80211_STYPE_AUTH >> 4) |
+		      BIT(IEEE80211_STYPE_DEAUTH >> 4) |
+		      BIT(IEEE80211_STYPE_ACTION >> 4),
+	},
 };
 
 static const struct cfg80211_ops wave600_cfg80211_ops = {
@@ -1718,8 +2661,6 @@ static const struct cfg80211_ops wave600_cfg80211_ops = {
 	.assoc = wave600_cfg80211_assoc,
 	.deauth = wave600_cfg80211_deauth,
 	.disassoc = wave600_cfg80211_disassoc,
-	.connect = wave600_cfg80211_connect,
-	.disconnect = wave600_cfg80211_disconnect,
 	.get_tx_power = wave600_cfg80211_get_txpower,
 	.set_tx_power = wave600_cfg80211_set_txpower,
 };
@@ -2194,6 +3135,12 @@ static void wave600_radio_cleanup(struct wave600_radio *radio)
 		if (!vap)
 			continue;
 
+		vap->removing = true;
+		if (wave600_vap_is_sta(vap) && radio->wiphy) {
+			wiphy_lock(radio->wiphy);
+			wave600_cfg80211_stop_sta_locked(vap);
+			wiphy_unlock(radio->wiphy);
+		}
 		wave600_vap_free_beacons(vap);
 		if (vap->ndev) {
 			wave600_dma_unbind_vap(vap);
