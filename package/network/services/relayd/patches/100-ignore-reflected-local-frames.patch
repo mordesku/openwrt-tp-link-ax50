@@ -1,0 +1,29 @@
+--- a/main.c
++++ b/main.c
+@@ -459,6 +459,14 @@
+ 			break;
+ 
+ 		pkt = (void *)pktbuf;
++		/* A Wi-Fi uplink can reflect our relayed broadcasts. Never
++		 * learn or relay frames carrying this interface's own address:
++		 * reflecting a client's gratuitous ARP back to its LAN makes
++		 * duplicate-address detection reject the client's valid lease.
++		 */
++		if (pktlen < sizeof(*pkt) ||
++		    !memcmp(pkt->eth.ether_shost, rif->sll.sll_addr, ETH_ALEN))
++			continue;
+ 		if (pkt->arp.arp_op == htons(ARPOP_REPLY))
+ 			recv_arp_reply(rif, pkt);
+ 		else if (pkt->arp.arp_op == htons(ARPOP_REQUEST))
+@@ -504,6 +512,11 @@
+ 
+ 		if (!pktlen)
+ 			break;
++
++		if (pktlen < sizeof(struct ether_header) ||
++		    !memcmp(((struct ether_header *)pktbuf)->ether_shost,
++		            rif->sll.sll_addr, ETH_ALEN))
++			continue;
+ 
+ 		if (!forward_bcast && !forward_dhcp)
+ 			continue;
