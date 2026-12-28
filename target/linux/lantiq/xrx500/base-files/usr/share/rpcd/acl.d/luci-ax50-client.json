@@ -1,0 +1,7 @@
+{
+	"luci-ax50-client": {
+		"description": "Switch the AX50 routed and IPv4 relay client profiles",
+		"read": { "ubus": { "ax50.client": [ "status" ] } },
+		"write": { "ubus": { "ax50.client": [ "set", "confirm" ] } }
+	}
+}
