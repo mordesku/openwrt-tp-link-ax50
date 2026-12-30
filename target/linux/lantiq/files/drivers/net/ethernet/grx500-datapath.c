@@ -3174,11 +3174,10 @@ void grx500_dcdp_unregister_radio(struct grx500_dcdp_port *port)
 	}
 
 	if (port->dma_ch_open) {
-		ltq_dma_chan_close(port->dma_ch);
+		ltq_dma_chan_desc_free(port->dma_ch);
 		grx500_dcdp_unmap_uncached(port->rx_out.virt);
 		port->rx_out.virt = NULL;
 		ltq_dma_chan_reset(port->dma_ch);
-		ltq_dma_chan_desc_free(port->dma_ch);
 		ltq_free_dma(port->dma_ch);
 		port->dma_ch_open = false;
 	}

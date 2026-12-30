@@ -347,12 +347,12 @@ static void wave600_pci_remove(struct pci_dev *pdev)
 		wave600_stats_sysfs_remove(wdev);
 		wave600_stats_cleanup(wdev);
 		wave600_dma_stop_netdev(wdev);
+		wave600_ipc_cleanup(wdev);
+		wave600_hw_reset(wdev);
 		wave600_dma_cleanup(wdev);
 		wave600_cfg80211_cleanup(wdev);
 		wave600_cal_cleanup(wdev);
 		wave600_ipc_fw_logger_cleanup(wdev);
-		wave600_ipc_cleanup(wdev);
-		wave600_hw_reset(wdev);
 	}
 }
 
