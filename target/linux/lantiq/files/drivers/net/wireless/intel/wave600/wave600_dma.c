@@ -1156,7 +1156,7 @@ netdev_tx_t wave600_dma_start_xmit(struct sk_buff *skb, struct net_device *ndev)
 	}
 
 	if (radio->dcdp_port && radio->dcdp_port->active) {
-		u16 subif_id = ((u16)vap->vap_id << 8) | 0xffu;
+		u16 subif_id = ((u16)vap->vap_id << 8) | (u16)W600_TX_MCF;
 		u32 skb_len = skb->len;
 		int ret;
 
