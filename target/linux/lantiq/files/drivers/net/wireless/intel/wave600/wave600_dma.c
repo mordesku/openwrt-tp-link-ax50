@@ -853,6 +853,60 @@ int wave600_dma_mgmt_tx(struct wave600_vap *vap, const u8 *buf, size_t len)
 	return 0;
 }
 
+int wave600_dma_tx_null_data(struct wave600_vap *vap, const u8 *da)
+{
+	struct wave600_radio *radio = vap->radio;
+	struct wave600_dev *wdev = radio->wdev;
+	struct wave600_dma *dma = &wdev->dma;
+	struct wave600_dma_ring *r = &dma->mgmt_tx;
+	struct wave600_host_dsc hd;
+	unsigned long flags;
+	u32 slot_idx, info0_val;
+	dma_addr_t slot_dma;
+	int sid;
+
+	if (!dma->data_path_ready || !dma->mgmt_tx_pool ||
+	    (!vap->ap_started && !wave600_vap_sta_active(vap)))
+		return -ENETDOWN;
+
+	if (!da || is_multicast_ether_addr(da))
+		return -EINVAL;
+
+	sid = wave600_vap_find_sid(vap, da);
+	if (sid < 0)
+		return -ENOENT;
+
+	/* Vendor hw_mmb.c:10962-10985 (PROCESS_NULL_DATA_PACKET): length=0, type=DATA, subtype=NULLFUNC */
+	info0_val = FIELD_PREP(GENMASK(25, 24), IEEE80211_FTYPE_DATA >> 2) |
+		    FIELD_PREP(GENMASK(29, 26), IEEE80211_STYPE_NULLFUNC >> 4) |
+		    FIELD_PREP(W600_TX_VAPID, vap->vap_id) |
+		    FIELD_PREP(W600_TX_STAID, (u16)sid);
+
+	spin_lock_irqsave(&dma->tx_lock, flags);
+	wave600_dma_mgmt_tx_clean_locked(dma, 32);
+	slot_idx = r->write_ptr;
+	if (((slot_idx + 1) % r->size) == r->read_ptr) {
+		spin_unlock_irqrestore(&dma->tx_lock, flags);
+		return -ENOSPC;
+	}
+	slot_dma = dma->mgmt_tx_pool_dma + (slot_idx * WAVE600_DMA_MGMT_BUF_SIZE);
+
+	memset(&hd, 0, sizeof(hd));
+	hd.info0 = cpu_to_le32(info0_val);
+	hd.info1 = cpu_to_le32(FIELD_PREP(W600_TX_CLASS, 15) |
+			       FIELD_PREP(W600_TX_EP, radio->ep));
+	hd.payload_addr = cpu_to_le32((u32)slot_dma);
+	hd.info3 = cpu_to_le32(FIELD_PREP(W600_TX_SOP_EOP, W600_NO_FRAG) |
+			       FIELD_PREP(W600_TX_OFFSET, 0) |
+			       FIELD_PREP(W600_TX_LENGTH, 0) |
+			       W600_OWN_FW);
+	hd.bd_index = cpu_to_le32(FIELD_PREP(W600_TX_BD_INDEX, slot_idx));
+
+	wave600_dma_ring_push(dma, r, &hd);
+	spin_unlock_irqrestore(&dma->tx_lock, flags);
+	return 0;
+}
+
 int wave600_dma_mgmt_tx_eapol(struct wave600_vap *vap, const u8 *buf, size_t len)
 {
 	struct wave600_radio *radio = vap->radio;

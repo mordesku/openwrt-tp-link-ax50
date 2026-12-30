@@ -47,6 +47,7 @@ struct wave600_vap;
 #define W600_VAP_FLAG_HE			0x04
 
 /* STA_ADD capability flags (mhi_umi.h) */
+#define W600_STA_FLAG_WDS			0x01
 #define W600_STA_FLAG_WME			0x02
 #define W600_STA_FLAG_8021X_OPEN		0x04
 #define W600_STA_FLAG_MFP			0x08
@@ -54,6 +55,11 @@ struct wave600_vap;
 #define W600_STA_FLAG_VHT			0x20
 #define W600_STA_FLAG_OMN			0x40
 #define W600_STA_FLAG_EXT_HE			0x02
+
+/* WDS_client_type values (UmiWDS_AES_e, mhi_umi.h:126) */
+#define W600_WDS_PEER_AP			0
+#define W600_WDS_FOUR_ADDR_STA			1
+#define W600_WDS_WPA_WDS			2
 
 /* TPC (mhi_mib_id.h) */
 #define W600_TPC_CAL_TYPE_LOGARITHMIC		1

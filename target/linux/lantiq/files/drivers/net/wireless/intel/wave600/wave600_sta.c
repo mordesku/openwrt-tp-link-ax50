@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <net/cfg80211.h>
 #include "wave600.h"
+#include "wave600_dma.h"
 #include "wave600_ipc.h"
 #include "wave600_umi.h"
 #include "wave600_sta.h"
@@ -324,7 +325,7 @@ int wave600_cfg80211_add_station(struct wiphy *wiphy,
 	 * In open AP mode: STA_ADD_FLAGS_IS_8021X_FILTER_OPEN (0x04) | STA_ADD_FLAGS_WME (0x02) = 0x06.
 	 * In WPA/WPA2/WPA3 mode: STA_ADD_FLAGS_WME (0x02) only. Port is closed until PTK handshake completes.
 	 */
-	req.flags = vap->is_secure ? W600_STA_FLAG_WME : (W600_STA_FLAG_WME | W600_STA_FLAG_8021X_OPEN);
+	req.flags |= vap->is_secure ? W600_STA_FLAG_WME : (W600_STA_FLAG_WME | W600_STA_FLAG_8021X_OPEN);
 
 	/* If client has MFP / PMF (802.11w / WPA3), set STA_ADD_FLAGS_MFP (0x08) */
 	if (params && (params->sta_flags_set & BIT(NL80211_STA_FLAG_MFP)))
@@ -414,9 +415,14 @@ int wave600_cfg80211_add_station(struct wiphy *wiphy,
 		req.flags_ext |= W600_STA_FLAG_EXT_HE;
 	}
 
-	dev_dbg(wdev->dev, "Radio %u STA_ADD %pM: sid %u aid %u flags 0x%02x flags_ext 0x%02x ht 0x%04x ampdu 0x%02x vht 0x%08x\n",
+	if (wave600_vap_is_sta(vap) && vap->use_4addr) {
+		req.flags |= W600_STA_FLAG_WDS;
+		req.wds_client_type = W600_WDS_FOUR_ADDR_STA;
+	}
+
+	dev_dbg(wdev->dev, "Radio %u STA_ADD %pM: sid %u aid %u flags 0x%02x flags_ext 0x%02x wds %u ht 0x%04x ampdu 0x%02x vht 0x%08x\n",
 		radio->radio_idx, mac, le16_to_cpu(req.sid), le16_to_cpu(req.aid),
-		req.flags, req.flags_ext, le16_to_cpu(req.ht_cap_info),
+		req.flags, req.flags_ext, req.wds_client_type, le16_to_cpu(req.ht_cap_info),
 		req.ampdu_param, le32_to_cpu(req.vht_cap_info));
 
 	ret = wave600_ipc_cmd_radio(wdev, radio->radio_idx,
@@ -487,6 +493,9 @@ int wave600_cfg80211_add_station(struct wiphy *wiphy,
 		radio->radio_idx, mac, cfm.status, sid, req.flags, req.flags_ext,
 		sta ? sta->is_he : 0, sta ? sta->is_vht : 0, sta ? sta->is_ht : 0);
 
+	if (sta->is_authorized && wave600_vap_is_sta(vap) && vap->use_4addr)
+		wave600_dma_tx_null_data(vap, mac);
+
 	return 0;
 }
 
@@ -551,6 +560,8 @@ int wave600_cfg80211_change_station(struct wiphy *wiphy,
 				dev_dbg(wdev->dev, "Radio %u SET_802_1X_FILTER %pM (sid %u) %s\n",
 					radio->radio_idx, mac, sid,
 					authorize ? "OPENED" : "CLOSED");
+				if (authorize && wave600_vap_is_sta(vap) && vap->use_4addr)
+					wave600_dma_tx_null_data(vap, mac);
 			}
 		}
 	}

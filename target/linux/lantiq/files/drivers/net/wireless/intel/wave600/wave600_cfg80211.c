@@ -1282,10 +1282,18 @@ wave600_cfg80211_add_virt_intf(struct wiphy *wiphy, const char *name,
 	if (type != NL80211_IFTYPE_AP && type != NL80211_IFTYPE_STATION)
 		return ERR_PTR(-EOPNOTSUPP);
 
+	if (params && params->use_4addr > 0 && type != NL80211_IFTYPE_STATION)
+		return ERR_PTR(-EOPNOTSUPP);
+
 	vap = wave600_alloc_vap(radio, name, name_assign_type, type,
 				params ? params->macaddr : NULL, false, true);
 	if (IS_ERR(vap))
 		return ERR_CAST(vap);
+
+	if (params && params->use_4addr > 0) {
+		vap->use_4addr = true;
+		vap->wdev_net->use_4addr = true;
+	}
 
 	return vap->wdev_net;
 }
@@ -2229,6 +2237,8 @@ static int wave600_cfg80211_change_virt_intf(struct wiphy *wiphy,
 	struct wave600_vap *vap = wave600_ndev_to_vap(ndev);
 	struct wave600_radio *radio = vap ? vap->radio : wave600_wiphy_to_radio(wiphy);
 	int i, new_id = -1;
+	bool iftype_same;
+	bool new_4addr;
 
 	dev_info(wiphy_dev(wiphy), "cfg80211 op: change_virtual_intf (ndev %s -> type %d)\n",
 		 ndev->name, type);
@@ -2242,14 +2252,22 @@ static int wave600_cfg80211_change_virt_intf(struct wiphy *wiphy,
 	if (!vap)
 		return -ENODEV;
 
-	if (ndev->ieee80211_ptr && ndev->ieee80211_ptr->iftype == type)
+	if (params && params->use_4addr > 0 && type != NL80211_IFTYPE_STATION)
+		return -EOPNOTSUPP;
+
+	iftype_same = ndev->ieee80211_ptr && ndev->ieee80211_ptr->iftype == type;
+	new_4addr = (params && params->use_4addr >= 0) ? (params->use_4addr > 0) : vap->use_4addr;
+	if (type != NL80211_IFTYPE_STATION)
+		new_4addr = false;
+
+	if (iftype_same && new_4addr == vap->use_4addr)
 		return 0;
 
 	if (vap->ap_started || vap->vap_added)
 		return -EBUSY;
 
 	mutex_lock(&radio->vap_lock);
-	if (type == NL80211_IFTYPE_STATION && vap->vap_id == 0) {
+	if (!iftype_same && type == NL80211_IFTYPE_STATION && vap->vap_id == 0) {
 		/* Keep VAP 0 reserved for master AP; re-slot STA to highest free slot (7..1). */
 		for (i = WAVE600_MAX_VAPS_PER_RADIO - 1; i >= 1; i--) {
 			if (!radio->vaps[i]) {
@@ -2264,13 +2282,16 @@ static int wave600_cfg80211_change_virt_intf(struct wiphy *wiphy,
 		radio->vaps[vap->vap_id] = NULL;
 		vap->vap_id = (u8)new_id;
 		radio->vaps[new_id] = vap;
-	} else if (type == NL80211_IFTYPE_AP && vap->vap_id != 0 && !radio->vaps[0]) {
+	} else if (!iftype_same && type == NL80211_IFTYPE_AP && vap->vap_id != 0 && !radio->vaps[0]) {
 		radio->vaps[vap->vap_id] = NULL;
 		vap->vap_id = 0;
 		radio->vaps[0] = vap;
 	}
-	if (ndev->ieee80211_ptr)
+	vap->use_4addr = new_4addr;
+	if (ndev->ieee80211_ptr) {
 		ndev->ieee80211_ptr->iftype = type;
+		ndev->ieee80211_ptr->use_4addr = new_4addr;
+	}
 	mutex_unlock(&radio->vap_lock);
 	return 0;
 }

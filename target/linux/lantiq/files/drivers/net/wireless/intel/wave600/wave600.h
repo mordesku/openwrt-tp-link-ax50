@@ -164,6 +164,7 @@ struct wave600_vap {
 	bool removing;
 	bool ap_started;
 	bool is_secure;
+	bool use_4addr;
 	s8 sta_signal;
 	u64 mgmt_tx_cookie;
 
