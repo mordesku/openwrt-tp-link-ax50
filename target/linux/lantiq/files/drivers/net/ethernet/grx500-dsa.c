@@ -58,7 +58,7 @@ struct grx500_dsa_vlan {
 	bool active;
 	u16 vid;
 	u16 port_mask;
-	u16 untag_mask;
+	u16 tag_mask;
 };
 
 struct grx500_dsa {
@@ -67,6 +67,7 @@ struct grx500_dsa {
 	struct mii_bus *gswip[2];
 	u16 br_port_mask;
 	bool vlan_filtering;
+	u16 pvid[GRX500_DSA_NUM_PORTS];
 	struct grx500_dsa_vlan vlans[GRX500_DSA_MAX_VLANS];
 };
 
@@ -279,29 +280,21 @@ static void grx500_dsa_get_ethtool_stats(struct dsa_switch *ds, int port,
 		memset(data, 0, sizeof(u64) * GRX500_GSWIP_RMON_STATS);
 }
 
-static int grx500_dsa_write_vlan_slot(struct grx500_dsa *priv, u16 slot,
-				      u16 vid, u16 fid, u16 port_mask,
-				      u16 untag_mask, bool valid)
+static int grx500_dsa_write_vlan(struct grx500_dsa *priv, u16 vid, u16 fid,
+				 u16 port_mask, u16 tag_mask)
 {
 	struct grx500_gswip_pce_entry entry = {
-		.index = slot,
-		.table = GRX500_PCE_TBL_ACTIVE_VLAN,
-		.key = { vid },
-		.val = { fid },
-		.valid = valid,
+		.index = vid,
+		.table = GRX500_PCE_TBL_VLAN_MAPPING,
+		.valid = !!port_mask,
 	};
-	int ret;
 
-	ret = grx500_gswip_pce_write(priv->gswip[0], false, &entry);
-	if (ret || !valid)
-		return ret;
+	if (port_mask) {
+		entry.val[0] = fid & 0x3f;
+		entry.val[1] = port_mask;
+		entry.val[2] = tag_mask;
+	}
 
-	memset(&entry, 0, sizeof(entry));
-	entry.index = slot;
-	entry.table = GRX500_PCE_TBL_VLAN_MAPPING;
-	entry.val[0] = vid;
-	entry.val[1] = port_mask;
-	entry.val[2] = untag_mask;
 	return grx500_gswip_pce_write(priv->gswip[0], false, &entry);
 }
 
@@ -320,15 +313,10 @@ static int grx500_dsa_port_bridge_join(struct dsa_switch *ds, int port,
 		return -EOPNOTSUPP;
 
 	priv->br_port_mask |= BIT(port);
-	if (!priv->vlan_filtering) {
-		ret = grx500_dsa_write_vlan_slot(priv, port + 1, 0, port + 1,
-						 0, 0, false);
-		if (ret)
-			return ret;
-		ret = grx500_dsa_write_vlan_slot(priv, GRX500_DSA_BR_FID, 0,
-						 GRX500_DSA_BR_FID,
-						 priv->br_port_mask | BIT(0),
-						 0, true);
+	if (priv->vlan_filtering) {
+		ret = grx500_dsa_write_vlan(priv, 0, GRX500_DSA_BR_FID,
+					    priv->br_port_mask | BIT(0),
+					    BIT(0));
 		if (ret)
 			return ret;
 	}
@@ -356,15 +344,11 @@ static void grx500_dsa_port_bridge_leave(struct dsa_switch *ds, int port,
 
 	priv->br_port_mask &= ~BIT(port);
 	grx500_gswip_set_pmap(priv->gswip[0], false, priv->br_port_mask);
-
-	if (!priv->vlan_filtering) {
-		grx500_dsa_write_vlan_slot(priv, GRX500_DSA_BR_FID, 0,
-					   GRX500_DSA_BR_FID,
-					   priv->br_port_mask | BIT(0),
-					   0, !!priv->br_port_mask);
-		grx500_dsa_write_vlan_slot(priv, port + 1, 0, port + 1,
-					   BIT(port) | BIT(0), 0, true);
-	}
+	if (priv->vlan_filtering)
+		grx500_dsa_write_vlan(priv, 0, GRX500_DSA_BR_FID,
+				      priv->br_port_mask ?
+				      (priv->br_port_mask | BIT(0)) : 0,
+				      priv->br_port_mask ? BIT(0) : 0);
 }
 
 static void grx500_dsa_port_stp_state_set(struct dsa_switch *ds, int port,
@@ -501,15 +485,21 @@ static int grx500_dsa_port_fdb_dump(struct dsa_switch *ds, int port,
 		addr[1] = mac.key[2] & 0xff;
 		addr[0] = (mac.key[2] >> 8) & 0xff;
 
+		u16 fid = FIELD_GET(GRX500_DSA_MAC_FID_MASK, mac.key[3]);
+		u16 vid = 0;
+
+		if (fid < GRX500_DSA_MAX_VLANS && priv->vlans[fid].active)
+			vid = priv->vlans[fid].vid;
+
 		if (mac.val[1] & GRX500_DSA_MAC_STATIC) {
 			if (mac.val[0] & BIT(port)) {
-				err = cb(addr, 0, true, data);
+				err = cb(addr, vid, true, data);
 				if (err)
 					return err;
 			}
 		} else if (port == FIELD_GET(GRX500_DSA_MAC_PORT_MASK,
 					     mac.val[0])) {
-			err = cb(addr, 0, false, data);
+			err = cb(addr, vid, false, data);
 			if (err)
 				return err;
 		}
@@ -536,9 +526,22 @@ static int grx500_dsa_port_vlan_filtering(struct dsa_switch *ds, int port,
 						 vlan_filtering);
 		if (ret)
 			return ret;
+		if (vlan_filtering) {
+			ret = grx500_gswip_set_vlan_admit(priv->gswip[0], false,
+							  p, !priv->pvid[p]);
+			if (ret)
+				return ret;
+		}
 	}
-	return grx500_gswip_set_vlan_ctrl(priv->gswip[0], false, 0,
-					  vlan_filtering);
+	ret = grx500_gswip_set_vlan_ctrl(priv->gswip[0], false, 0,
+					 vlan_filtering);
+	if (ret)
+		return ret;
+	return grx500_dsa_write_vlan(priv, 0, GRX500_DSA_BR_FID,
+				     (vlan_filtering && priv->br_port_mask) ?
+				     (priv->br_port_mask | BIT(0)) : 0,
+				     (vlan_filtering && priv->br_port_mask) ?
+				     BIT(0) : 0);
 }
 
 static int grx500_dsa_port_vlan_add(struct dsa_switch *ds, int port,
@@ -547,7 +550,8 @@ static int grx500_dsa_port_vlan_add(struct dsa_switch *ds, int port,
 {
 	struct grx500_dsa *priv = ds->priv;
 	bool untagged = vlan->flags & BRIDGE_VLAN_INFO_UNTAGGED;
-	int i, slot = -1;
+	bool pvid = vlan->flags & BRIDGE_VLAN_INFO_PVID;
+	int i, slot = -1, ret;
 
 	if (port == 0)
 		return 0;
@@ -565,44 +569,76 @@ static int grx500_dsa_port_vlan_add(struct dsa_switch *ds, int port,
 	if (slot < 0)
 		return -ENOSPC;
 
+	if (pvid) {
+		ret = grx500_gswip_set_pvid(priv->gswip[0], false, port,
+					    vlan->vid);
+		if (ret)
+			return ret;
+		priv->pvid[port] = vlan->vid;
+	} else if (priv->pvid[port] == vlan->vid) {
+		ret = grx500_gswip_set_pvid(priv->gswip[0], false, port, 0);
+		if (ret)
+			return ret;
+		priv->pvid[port] = 0;
+	}
+	if (priv->vlan_filtering) {
+		ret = grx500_gswip_set_vlan_admit(priv->gswip[0], false, port,
+						  !priv->pvid[port]);
+		if (ret)
+			return ret;
+	}
+
 	priv->vlans[slot].active = true;
 	priv->vlans[slot].vid = vlan->vid;
 	priv->vlans[slot].port_mask |= BIT(port) | BIT(0);
+	priv->vlans[slot].tag_mask |= BIT(0);
 	if (untagged)
-		priv->vlans[slot].untag_mask |= BIT(port);
+		priv->vlans[slot].tag_mask &= ~BIT(port);
 	else
-		priv->vlans[slot].untag_mask &= ~BIT(port);
+		priv->vlans[slot].tag_mask |= BIT(port);
 
-	return grx500_dsa_write_vlan_slot(priv, slot, vlan->vid, slot,
-					  priv->vlans[slot].port_mask,
-					  priv->vlans[slot].untag_mask, true);
+	return grx500_dsa_write_vlan(priv, vlan->vid, slot,
+				     priv->vlans[slot].port_mask,
+				     priv->vlans[slot].tag_mask);
 }
 
 static int grx500_dsa_port_vlan_del(struct dsa_switch *ds, int port,
 				    const struct switchdev_obj_port_vlan *vlan)
 {
 	struct grx500_dsa *priv = ds->priv;
-	int i;
+	int i, ret;
 
 	if (port <= 1 || port >= GRX500_DSA_NUM_PORTS)
 		return 0;
+
+	if (priv->pvid[port] == vlan->vid) {
+		ret = grx500_gswip_set_pvid(priv->gswip[0], false, port, 0);
+		if (ret)
+			return ret;
+		priv->pvid[port] = 0;
+		if (priv->vlan_filtering) {
+			ret = grx500_gswip_set_vlan_admit(priv->gswip[0], false,
+							  port, true);
+			if (ret)
+				return ret;
+		}
+	}
 
 	for (i = 8; i < GRX500_DSA_MAX_VLANS; i++) {
 		if (!priv->vlans[i].active || priv->vlans[i].vid != vlan->vid)
 			continue;
 
 		priv->vlans[i].port_mask &= ~BIT(port);
-		priv->vlans[i].untag_mask &= ~BIT(port);
+		priv->vlans[i].tag_mask &= ~BIT(port);
 		if (!(priv->vlans[i].port_mask & ~BIT(0))) {
 			priv->vlans[i].active = false;
 			priv->vlans[i].port_mask = 0;
-			return grx500_dsa_write_vlan_slot(priv, i, vlan->vid, i,
-							  0, 0, false);
+			priv->vlans[i].tag_mask = 0;
+			return grx500_dsa_write_vlan(priv, vlan->vid, i, 0, 0);
 		}
-		return grx500_dsa_write_vlan_slot(priv, i, vlan->vid, i,
-						  priv->vlans[i].port_mask,
-						  priv->vlans[i].untag_mask,
-						  true);
+		return grx500_dsa_write_vlan(priv, vlan->vid, i,
+					     priv->vlans[i].port_mask,
+					     priv->vlans[i].tag_mask);
 	}
 	return 0;
 }

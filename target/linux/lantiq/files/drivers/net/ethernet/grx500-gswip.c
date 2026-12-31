@@ -40,14 +40,20 @@
 #define GRX500_SDMA_PCTRL_FCSIGN	5
 
 #define GRX500_PCE_PCTRL		0x480
+#define GRX500_PCE_PCTRL_0(port)	(0x480 + 10 * (port))
+#define GRX500_PCE_PCTRL_0_TVM		BIT(5)
 #define GRX500_PCE_PCTRL_1(port)	(0x481 + 10 * (port))
 #define GRX500_PCE_PCTRL_1_LRNLIM_MASK	GENMASK(7, 0)
 #define GRX500_PCE_PCTRL_3		0x483
 #define GRX500_PCE_PCTRL_3_LNDIS	BIT(15)
 #define GRX500_PCE_VCTRL(port)		(0x485 + 10 * (port))
 #define GRX500_PCE_VCTRL_UVR		BIT(0)
+#define GRX500_PCE_VCTRL_VINR_MASK	GENMASK(2, 1)
+#define GRX500_PCE_VCTRL_VINR_TAGGED	BIT(1)
 #define GRX500_PCE_VCTRL_VIMR		BIT(3)
 #define GRX500_PCE_VCTRL_VEMR		BIT(4)
+#define GRX500_PCE_DEFPVID(port)	(0x486 + 10 * (port))
+#define GRX500_PCE_DEFPVID_MASK		GENMASK(11, 0)
 #define GRX500_PCE_GCTRL		0x456
 #define GRX500_PCE_GCTRL_MTFL		BIT(0)
 #define GRX500_PCE_GCTRL_MC_VALID	BIT(3)
@@ -173,8 +179,7 @@ int grx500_gswip_prepare_pce(struct mii_bus *bus, bool right)
 	grx500_gswip_update_bits(base, GRX500_PCE_GCTRL,
 				 GRX500_PCE_GCTRL_MC_VALID |
 				 (right ? 0 : GRX500_PCE_GCTRL_VLAN),
-				 GRX500_PCE_GCTRL_MC_VALID |
-				 (right ? 0 : GRX500_PCE_GCTRL_VLAN));
+				 GRX500_PCE_GCTRL_MC_VALID);
 	grx500_gswip_update_bits(base, GRX500_BM_QUEUE_GCTRL, BIT(10), 0);
 	for (port = 0; port <= (right ? 15 : 5); port++) {
 		grx500_gswip_update_bits(base, GRX500_BM_PCFG + 2 * port,
@@ -183,26 +188,11 @@ int grx500_gswip_prepare_pce(struct mii_bus *bus, bool right)
 					 BIT(2), BIT(2));
 	}
 	if (!right) {
-		for (port = 2; port <= 5; port++) {
-			struct grx500_gswip_pce_entry vlan = {
-				.index = port + 1,
-				.table = GRX500_PCE_TBL_ACTIVE_VLAN,
-				.val = { port + 1 },
-				.valid = true,
-			};
-
-			ret = grx500_gswip_pce_write(bus, false, &vlan);
-			if (ret)
-				return ret;
-
-			memset(&vlan, 0, sizeof(vlan));
-			vlan.index = port + 1;
-			vlan.table = GRX500_PCE_TBL_VLAN_MAPPING;
-			vlan.val[1] = BIT(port) | BIT(0);
-			ret = grx500_gswip_pce_write(bus, false, &vlan);
-			if (ret)
-				return ret;
-		}
+		for (port = 0; port <= 5; port++)
+			grx500_gswip_update_bits(base,
+						 GRX500_PCE_PCTRL_0(port),
+						 GRX500_PCE_PCTRL_0_TVM,
+						 GRX500_PCE_PCTRL_0_TVM);
 	}
 	dev_info(bus->parent, "GSWIP PCE parser loaded (%zu rows); switch enabled\n",
 		 ARRAY_SIZE(grx500_pce_ucode));
@@ -635,9 +625,8 @@ int grx500_gswip_set_vlan_ctrl(struct mii_bus *bus, bool right, u8 port,
 			       bool vlan_aware)
 {
 	void __iomem *base;
-	u32 vctrl = vlan_aware ? (GRX500_PCE_VCTRL_UVR |
-				  GRX500_PCE_VCTRL_VIMR |
-				  GRX500_PCE_VCTRL_VEMR) : 0;
+	u32 vctrl = (vlan_aware && port != 0) ? (GRX500_PCE_VCTRL_UVR |
+						 GRX500_PCE_VCTRL_VIMR) : 0;
 
 	if (!grx500_gswip_bus_valid(bus, right) || port > (right ? 15 : 5))
 		return -EINVAL;
@@ -646,10 +635,49 @@ int grx500_gswip_set_vlan_ctrl(struct mii_bus *bus, bool right, u8 port,
 	grx500_gswip_update_bits(base, GRX500_PCE_VCTRL(port),
 				 GRX500_PCE_VCTRL_UVR |
 				 GRX500_PCE_VCTRL_VIMR |
-				 GRX500_PCE_VCTRL_VEMR, vctrl);
+				 GRX500_PCE_VCTRL_VEMR |
+				 (vlan_aware ? 0 : GRX500_PCE_VCTRL_VINR_MASK),
+				 vctrl);
+	grx500_gswip_update_bits(base, GRX500_PCE_PCTRL_0(port),
+				 GRX500_PCE_PCTRL_0_TVM,
+				 vlan_aware ? 0 : GRX500_PCE_PCTRL_0_TVM);
+	if (!right)
+		grx500_gswip_update_bits(base, GRX500_PCE_GCTRL,
+					 GRX500_PCE_GCTRL_VLAN,
+					 vlan_aware ? GRX500_PCE_GCTRL_VLAN : 0);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(grx500_gswip_set_vlan_ctrl);
+
+int grx500_gswip_set_pvid(struct mii_bus *bus, bool right, u8 port, u16 pvid)
+{
+	void __iomem *base;
+
+	if (!grx500_gswip_bus_valid(bus, right) || port > (right ? 15 : 5))
+		return -EINVAL;
+	base = bus->priv;
+
+	grx500_gswip_update_bits(base, GRX500_PCE_DEFPVID(port),
+				 GRX500_PCE_DEFPVID_MASK, pvid);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(grx500_gswip_set_pvid);
+
+int grx500_gswip_set_vlan_admit(struct mii_bus *bus, bool right, u8 port,
+				bool tagged_only)
+{
+	void __iomem *base;
+
+	if (!grx500_gswip_bus_valid(bus, right) || port > (right ? 15 : 5))
+		return -EINVAL;
+	base = bus->priv;
+
+	grx500_gswip_update_bits(base, GRX500_PCE_VCTRL(port),
+				 GRX500_PCE_VCTRL_VINR_MASK,
+				 tagged_only ? GRX500_PCE_VCTRL_VINR_TAGGED : 0);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(grx500_gswip_set_vlan_admit);
 
 int grx500_gswip_set_port_learning(struct mii_bus *bus, bool right, u8 port,
 				   bool enable)
