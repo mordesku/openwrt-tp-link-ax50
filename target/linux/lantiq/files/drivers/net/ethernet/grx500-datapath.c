@@ -10,6 +10,7 @@
 #include <linux/grx500-pae.h>
 #include <linux/grx500-umt.h>
 #include <linux/hashtable.h>
+#include <linux/if_pppox.h>
 #include <linux/if_vlan.h>
 #include <linux/in.h>
 #include <linux/in6.h>
@@ -40,6 +41,7 @@
 #include <linux/vmalloc.h>
 #include <net/dsa.h>
 #include <net/flow_offload.h>
+#include <net/netfilter/nf_flow_table.h>
 #include <net/pkt_cls.h>
 #include <lantiq_dmax.h>
 
@@ -319,6 +321,8 @@ struct grx500_datapath {
 	u32 pae_hit_cnt;
 	int pae_last_err;
 	u8 pae_last_stage;
+	u32 pae_pppoe_up;
+	u32 pae_pppoe_down;
 	struct mutex dcdp_lock;
 	struct grx500_dcdp_port dcdp_ports[GRX500_DCDP_MAX_RADIOS];
 };
@@ -2113,7 +2117,12 @@ static int grx500_pae_cls_replace(struct grx500_datapath *dp,
 	struct net_device *in_dev, *out_dev = NULL;
 	u8 eth_hdr[12] = { 0 }, eth_mask[12] = { 0 };
 	bool has_snat = false, has_dnat = false;
+	/* nf_flow_table uses the tuple as cookie. PPPoE on ingress is only
+	 * visible there: the flower match carries no encapsulation for it.
+	 */
+	const struct flow_offload_tuple *tuple = (const void *)f->cookie;
 	u16 in_port_map, out_port_map, sess_idx;
+	bool in_pppoe = false;
 	int i, ret;
 
 	if (!dp->pae) {
@@ -2209,6 +2218,16 @@ static int grx500_pae_cls_replace(struct grx500_datapath *dp,
 		case FLOW_ACTION_REDIRECT:
 			out_dev = act->dev;
 			break;
+		case FLOW_ACTION_PPPOE_PUSH:
+			if (flow.pppoe_en) {
+				dp->pae_last_stage = 6;
+				dp->pae_last_err = -EOPNOTSUPP;
+				dp->pae_replace_err++;
+				return -EOPNOTSUPP;
+			}
+			flow.pppoe_en = true;
+			flow.pppoe_sid = act->pppoe.sid;
+			break;
 		default:
 			dp->pae_last_stage = 6;
 			dp->pae_last_err = -EOPNOTSUPP;
@@ -2232,9 +2251,34 @@ static int grx500_pae_cls_replace(struct grx500_datapath *dp,
 		return ret;
 	}
 
+	if (tuple) {
+		for (i = 0; i < tuple->encap_num; i++) {
+			if (tuple->encap[i].proto != htons(ETH_P_PPP_SES) ||
+			    in_pppoe || flow.pppoe_en) {
+				dp->pae_last_stage = 10;
+				dp->pae_last_err = -EOPNOTSUPP;
+				dp->pae_replace_err++;
+				return -EOPNOTSUPP;
+			}
+			in_pppoe = true;
+		}
+	}
+
 	flow.dst_port_map = out_port_map;
-	flow.mtu = out_dev->mtu;
+	flow.mtu = (tuple && tuple->mtu) ? min_t(u32, tuple->mtu, out_dev->mtu) :
+					   out_dev->mtu;
 	flow.ttl_dec = true;
+
+	if (flow.pppoe_en) {
+		/* The PAE inserts the PPPoE header on egress. */
+		flow.mtu = min_t(u32, flow.mtu, out_dev->mtu - PPPOE_SES_HLEN);
+		dp->pae_pppoe_up++;
+	} else if (in_pppoe) {
+		/* The PAE removes the PPPoE header before forwarding. */
+		flow.pppoe_en = true;
+		flow.pppoe_sid = tuple->encap[0].id;
+		dp->pae_pppoe_down++;
+	}
 
 	if (memchr_inv(eth_mask, 0xff, ETH_ALEN) == NULL) {
 		memcpy(flow.dst_mac, eth_hdr, ETH_ALEN);
@@ -2269,6 +2313,7 @@ static int grx500_pae_cls_replace(struct grx500_datapath *dp,
 		flow.dir = has_snat ? 1 : 0;
 	} else {
 		flow.mode = GRX500_PAE_MODE_ROUTING;
+		flow.dir = out_port_map == BIT(GRX500_WAN_ENDPOINT);
 	}
 
 	mutex_lock(&dp->pae_lock);
@@ -2804,6 +2849,10 @@ static ssize_t status_show(struct device *dev,
 		READ_ONCE(dp->pae_hit_cnt),
 		READ_ONCE(dp->pae_last_stage),
 		READ_ONCE(dp->pae_last_err));
+	len += sysfs_emit_at(buf, len,
+		"pae_pppoe up=%u down=%u\n",
+		READ_ONCE(dp->pae_pppoe_up),
+		READ_ONCE(dp->pae_pppoe_down));
 	if (dp->pae) {
 		u32 gctrl0 = 0, gctrl1 = 0, tfcr_num = 0;
 		u16 k12 = 0, v9 = 0;
