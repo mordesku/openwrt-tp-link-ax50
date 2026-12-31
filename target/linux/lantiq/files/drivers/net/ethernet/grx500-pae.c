@@ -19,6 +19,7 @@
 #define GRX500_PAE_MAC_SIZE		512
 #define GRX500_PAE_PPPOE_SIZE		16
 #define GRX500_PAE_MTU_SIZE		8
+#define GRX500_PAE_SMAC_SIZE		256
 
 #define GRX500_PAE_TBL_SESSION		0x00
 #define GRX500_PAE_TBL_IP		0x01
@@ -325,13 +326,16 @@ static void grx500_pae_ip_put(struct grx500_pae_ctx *ctx, u16 idx)
 	grx500_pae_rtbl_write(ctx, &prog);
 }
 
+/* Session entries treat MAC index 0 as "keep the address", so it is never
+ * handed out. The source index field is narrower than the table.
+ */
 static int grx500_pae_mac_alloc(struct grx500_pae_ctx *ctx, const u8 *mac,
-				u16 *out_idx)
+				int limit, u16 *out_idx)
 {
 	struct grx500_pae_tbl_prog prog = { 0 };
 	int i, free_idx = -1, ret;
 
-	for (i = 0; i < GRX500_PAE_MAC_SIZE; i++) {
+	for (i = 1; i < limit; i++) {
 		if (ctx->mac_tbl[i].valid) {
 			if (ether_addr_equal(ctx->mac_tbl[i].mac, mac)) {
 				ctx->mac_tbl[i].refcnt++;
@@ -549,12 +553,14 @@ int grx500_pae_session_add(struct grx500_pae_ctx *ctx,
 	if (ret)
 		goto err_nat_ip;
 	if (flow->use_src_mac) {
-		ret = grx500_pae_mac_alloc(ctx, flow->src_mac, &smac_idx);
+		ret = grx500_pae_mac_alloc(ctx, flow->src_mac,
+					   GRX500_PAE_SMAC_SIZE, &smac_idx);
 		if (ret)
 			goto err_mtu;
 	}
 	if (flow->use_dst_mac) {
-		ret = grx500_pae_mac_alloc(ctx, flow->dst_mac, &dmac_idx);
+		ret = grx500_pae_mac_alloc(ctx, flow->dst_mac,
+					   GRX500_PAE_MAC_SIZE, &dmac_idx);
 		if (ret)
 			goto err_smac;
 	}
@@ -626,7 +632,7 @@ int grx500_pae_session_add(struct grx500_pae_ctx *ctx,
 	prog.val[2] = nat_ip_idx & 0x7ff;
 	prog.val[3] = flow->nat_port;
 	prog.val[4] = (mtu_idx & 0x7) | ((smac_idx & 0xff) << 8);
-	prog.val[5] = dmac_idx & 0x3ff;
+	prog.val[5] = dmac_idx & 0x1ff;
 	prog.val[6] = pppoe_idx & 0xf;
 	prog.val[7] = 0x3f << 8;
 	prog.val[8] = (flow->fid & 0x3f) | ((u16)flow->flow_id << 8);
